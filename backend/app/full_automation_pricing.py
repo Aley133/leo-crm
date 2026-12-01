@@ -107,17 +107,26 @@ def decide_automated_price(
     ceiling = min(ceilings) if coordinated else ceilings[min(rank, len(ceilings)) - 1]
     if not coordinated and competitive_ceilings:
         ceiling = min(ceiling, min(competitive_ceilings))
-    rank_rivals = external if coordinated else rivals
-    if len(rank_rivals) >= rank:
-        ceiling = min(ceiling, Decimal(str(rank_rivals[rank - 1]["price_kzt"])) - 1)
+    if len(external) >= rank:
+        ceiling = min(ceiling, Decimal(str(external[rank - 1]["price_kzt"])) - 1)
+    external_ceiling = ceiling.to_integral_value(rounding=ROUND_FLOOR)
+    if not coordinated and len(rivals) >= rank:
+        ceiling = min(ceiling, Decimal(str(rivals[rank - 1]["price_kzt"])) - 1)
     if config.get("maximum_price_kzt"):
         ceiling = min(ceiling, Decimal(str(config["maximum_price_kzt"])))
     ceiling = ceiling.to_integral_value(rounding=ROUND_FLOOR)
     if ceiling < floor:
+        if external_ceiling < floor:
+            return result(
+                floor,
+                "floor_limited",
+                f"Конкурентная цена по внешним продавцам ниже порога; цель — безопасный порог {floor:.0f} ₸.",
+                own != floor,
+            )
         return result(
             max(own, floor),
             "floor_limited",
-            "Конкурентная цена с учётом доставки недоступна при заданной минимальной прибыли; порог сохранён.",
+            "Место по цене ограничено предложением своего магазина; цена учитывает безопасный порог.",
             own < floor,
         )
     candidates = [ceiling] + [
