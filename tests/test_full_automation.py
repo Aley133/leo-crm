@@ -155,6 +155,42 @@ def test_floor_never_undercut_when_top_three_impossible():
     assert d.target_price_kzt == 15000 and d.status == "floor_limited"
 
 
+@pytest.mark.parametrize("own_price", [6776, 4499, 3800])
+def test_external_price_below_floor_moves_to_floor_once(own_price):
+    decision = decide_automated_price(
+        own_price_kzt=own_price,
+        safe_floor_kzt=4499,
+        unit_cost_kzt=3093,
+        offers_complete=True,
+        market_offers=[
+            {"is_own": True, "price_kzt": own_price, "delivery_days": 2},
+            {"price_kzt": 3999, "delivery_days": 2},
+        ],
+    )
+
+    assert decision.status == "floor_limited"
+    assert decision.target_price_kzt == 4499
+    assert decision.write_allowed is (own_price != 4499)
+
+
+def test_owned_offer_alone_cannot_trigger_floor_reduction():
+    decision = decide_automated_price(
+        own_price_kzt=6776,
+        safe_floor_kzt=4499,
+        unit_cost_kzt=3093,
+        offers_complete=True,
+        market_offers=[
+            {"is_own": True, "price_kzt": 6776, "delivery_days": 2},
+            {"is_owned_peer": True, "price_kzt": 3999, "delivery_days": 2},
+            {"price_kzt": 7000, "delivery_days": 2},
+        ],
+        target_position=1,
+    )
+
+    assert decision.target_price_kzt == 6776
+    assert not decision.write_allowed
+
+
 def test_missing_coverage_blocks_writes():
     d = decide_automated_price(
         own_price_kzt=14000,
@@ -318,6 +354,49 @@ def test_slower_seller_raise_survives_scan_and_inventory_apply_recheck(db_sessio
             db_session, workspace_id=1, job_id=job.id, agent_id="test", lease_token=job.lease_token)
         assert prepared["ready"]
         assert Decimal(prepared["target_price_kzt"]) == 4899
+
+
+@pytest.mark.parametrize("fulfillment_mode", ["inventory", "preorder"])
+def test_external_price_below_floor_queues_safe_price_through_apply(db_session, fulfillment_mode):
+    with workspace_context(1):
+        if fulfillment_mode == "inventory":
+            _, cost_source, policy, state = _seed_fast_product(db_session)
+            cost_source.unit_cost = Decimal("3093")
+        else:
+            from tests.test_fast_supplier_events import _seed_fast_supplier
+
+            _, cost_source, policy = _seed_fast_supplier(db_session)
+            cost_source.current_price = Decimal("3093")
+            state = svc.ensure_state(db_session, policy=policy, workspace_id=1)
+        policy.pricing_mode = "automation"
+        policy.minimum_profit_kzt = Decimal("500")
+        db_session.flush()
+        svc.queue_scan(db_session, policy=policy, workspace_id=1, reason="external_below_floor")
+        job = svc.claim_job(db_session, workspace_id=1, agent_id="test")
+        result = runtime._complete_scan_v2(
+            db_session, workspace_id=1, job_id=job.id, agent_id="test",
+            lease_token=job.lease_token, succeeded=True,
+            market_payload={
+                "own_price_kzt": "6776", "competitor_price_kzt": "3999",
+                "market_context_ok": True, "page_visible_price_kzt": "3999",
+                "offers_complete": True, "seller_count": 2,
+                "offers": [
+                    {"is_own": True, "price_kzt": "6776", "delivery_days": 2},
+                    {"price_kzt": "3999", "delivery_days": 2},
+                ],
+            },
+        )
+
+        assert result["queued_apply"]
+        assert result["decision"]["status"] == "floor_limited"
+        assert state.safe_floor_kzt == state.target_price_kzt == Decimal("4499")
+        job = svc.claim_job(db_session, workspace_id=1, agent_id="test")
+        prepared = runtime._prepare_apply_v2(
+            db_session, workspace_id=1, job_id=job.id, agent_id="test", lease_token=job.lease_token,
+        )
+        assert prepared["ready"]
+        assert prepared["fulfillment_mode"] == fulfillment_mode
+        assert Decimal(prepared["target_price_kzt"]) == 4499
 
 
 def test_pending_verification_blocks_mode_transition(db_session):
