@@ -697,8 +697,8 @@ def test_product_test_ui_uses_local_fast_agent() -> None:
     assert '@router.get("/crm/add-product"' in ui
     assert 'data-product-test-page="product-test"' in test_html
     assert 'data-product-test-page="add-product"' in add_html
-    assert 'product-test.js?v=20261030-1' in test_html
-    assert 'product-test.js?v=20261030-1' in add_html
+    assert 'product-test.js?v=20261209-1' in test_html
+    assert 'product-test.js?v=20261209-1' in add_html
     assert ui.count('headers={"Cache-Control": "no-store"}') >= 3
     assert 'id="discover-form"' in test_html
     assert 'id="discover-mode"' in test_html
@@ -1548,6 +1548,9 @@ def test_manual_ozon_url_never_backfills_from_a_different_search_card(monkeypatc
                 "card": {},
             }
 
+        def product_page_delivery_html(self, product_url: str) -> dict:
+            return {"ok": False, "attempt": {"status_code": 200}}
+
         def search(self, query: str, page: int = 1) -> dict:
             return {
                 "attempt": {"status_code": 200, "blocked": False},
@@ -1567,6 +1570,14 @@ def test_manual_ozon_url_never_backfills_from_a_different_search_card(monkeypatc
 
     with pytest.raises(RuntimeError, match="подтверждённая доставка"):
         product_discovery_runtime.validate_supplier_url(url)
+    partial = product_discovery_runtime.validate_supplier_url(url, allow_unconfirmed_delivery=True)
+    assert partial["price_confirmed"] is True
+    assert partial["validated"] is False
+    assert partial["supplier_delivery_days"] is None
+    assert partial["supplier_delivery_date"] is None
+    assert partial["supplier_image_url"] is None
+    assert "exact_product_html: HTTP 200" in partial["supplier_delivery_error"]
+    assert "поиск: HTTP 200" in partial["supplier_delivery_error"]
 
 
 def test_manual_ozon_url_rejects_implausible_delivery_instead_of_saving_365_days(monkeypatch) -> None:
@@ -2788,6 +2799,62 @@ def test_product_photos_are_lazy_in_core_crm_surfaces() -> None:
         assert "product-image-resolver.js" in page
     photo_css = (ROOT / "backend/app/static/product-images.css").read_text(encoding="utf-8")
     assert ".product-thumb,.order-product-photo,.product-photo,.fast-product-photo,.dumping-product-photo{width:100px;height:100px" in photo_css
+
+
+def test_new_card_keeps_draft_until_exact_delivery_is_confirmed(db_session) -> None:
+    _seed_agent_account(db_session)
+    identity = ProductTestAgentIdentity(
+        agent_id="product-test-w1", agent_kind="product_test", workspace_id=1, merchant_uid="merchant-1"
+    )
+    url = "https://ozon.kz/product/vitamin-d3-600me-kapsuly-240mg-5006692009/"
+    draft = {
+        "sku": "5006692009",
+        "title": "Витамин D3",
+        "brand": "Test",
+        "category": "Master - Vitamins",
+        "description": "Описание товара по данным производителя. " * 4,
+        "images": ["https://ir.ozone.ru/vitamin-d3.jpg"],
+    }
+
+    def prepare(supplier):
+        prepare_product_test_new_card(ProductTestNewCardRequest(supplier_url=url), db_session)
+        claim = claim_product_test_job(identity, db_session)["job"]
+        return complete_product_test_job(
+            claim["id"],
+            ProductTestAgentResult(
+                agent_id=identity.agent_id,
+                workspace_id=1,
+                lease_token=claim["lease_token"],
+                status="succeeded",
+                result={"draft": draft, "supplier": supplier},
+            ),
+            db_session,
+        )
+
+    price = {"supplier_url": url, "supplier_price_kzt": 4200, "price_confirmed": True}
+    result = prepare({**price, "validated": False, "supplier_delivery_error": "Срок Ozon не найден"})
+    item = result["item"]
+    item_id = item["id"]
+    assert result["job"]["item_id"] == item_id
+    assert item["status"] == "new_card_waiting_delivery"
+    assert item["preorder_days"] == 0
+    assert item["test_price_kzt"] is None
+    assert item["offers"]["new_card"]["images"] == draft["images"]
+    assert item["offers"]["supplier"]["supplier_delivery_error"] == "Срок Ozon не найден"
+    with pytest.raises(HTTPException, match="Ozon не подтвердил доставку"):
+        create_product_test_new_card(item_id, db_session)
+
+    edited = update_product_test_new_card(
+        item_id, ProductTestNewCardUpdate(sku="D3-custom", title="Витамин D3, капсулы"), db_session
+    )
+    assert edited["status"] == "new_card_waiting_delivery"
+    confirmed = prepare({**price, "validated": True, "supplier_delivery_days": 0})["item"]
+    assert confirmed["id"] == item_id
+    assert confirmed["status"] == "new_card_ready"
+    assert confirmed["preorder_days"] == 1
+    assert confirmed["offers"]["new_card"]["sku"] == "D3-custom"
+    assert confirmed["name"] == "Витамин D3, капсулы"
+    assert create_product_test_new_card(item_id, db_session)["job"]["job_type"] == "create_new_card"
 
 
 def test_new_card_route_waits_for_moderation_then_uses_existing_enrollment(db_session) -> None:

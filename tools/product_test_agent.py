@@ -40,7 +40,7 @@ from tools.product_test_new_card import (
 )
 
 
-VERSION = "1.1.28"
+VERSION = "1.1.29"
 AGENT_KIND = "product_test"
 DEFAULT_API_URL = "https://leo-crm-api.onrender.com"
 HEARTBEAT_SECONDS = 20
@@ -645,7 +645,9 @@ async def _execute_job(
                 f"Ozon SKU {official_sku} уже существует в Merchant Cabinet; повторный Product Import запрещён"
             )
         draft["merchant_state"] = merchant_state.dict()
-        supplier = await asyncio.to_thread(validate_supplier_url, product_url, product=None)
+        supplier = await asyncio.to_thread(
+            validate_supplier_url, product_url, allow_unconfirmed_delivery=True
+        )
         return {"draft": draft, "supplier": supplier}
     if job_type == "map_new_card_category":
         if kaspi_api_token_provider is None:

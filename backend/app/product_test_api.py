@@ -451,15 +451,31 @@ def _settings(db: Session, workspace_id: int) -> ProductTestSettings:
     return row
 
 
+def _new_card_delivery_confirmed(supplier: dict) -> bool:
+    days = supplier.get("supplier_delivery_days")
+    return type(days) is int and 0 <= days <= 60 and not supplier.get("supplier_delivery_error")
+
+
+def _new_card_draft_status(draft: dict, supplier: dict) -> str:
+    if not supplier.get("validated") or not _new_card_delivery_confirmed(supplier):
+        return "new_card_waiting_delivery"
+    return "new_card_draft" if draft["validation_errors"] else "new_card_ready"
+
+
 def _refresh_upload_plan(item: ProductTestItem, settings: ProductTestSettings) -> dict | None:
     """Keep the operator preview and the eventual create job on one calculation."""
 
     details = dict(item.offers_json or {})
     supplier = details.get("supplier") if isinstance(details.get("supplier"), dict) else {}
     supplier_cost = _money(supplier.get("supplier_price_kzt"))
-    if not supplier.get("validated") or supplier_cost is None:
+    new_card = _is_new_card_item(item)
+    if (
+        not supplier.get("validated")
+        or supplier_cost is None
+        or (new_card and not _new_card_delivery_confirmed(supplier))
+    ):
         item.test_price_kzt = None
-        item.preorder_days = max(1, int(item.preorder_days or 0))
+        item.preorder_days = 0 if new_card else max(1, int(item.preorder_days or 0))
         details.pop("initial_pricing", None)
         item.offers_json = details
         return None
@@ -822,14 +838,16 @@ def _supplier_payload(result: dict, *, fallback_url: str) -> dict:
     url = str(result.get("supplier_url") or fallback_url or "").strip()[:4000]
     if price is None or not url or not result.get("price_confirmed", result.get("validated")):
         raise ValueError("Ozon не подтвердил цену поставщика для новой карточки")
+    delivery_confirmed = _new_card_delivery_confirmed(result)
     return {
         "supplier_url": url,
         "supplier_price_kzt": format(price, "f"),
         "supplier_price_source": result.get("supplier_price_source"),
-        "supplier_delivery_days": result.get("supplier_delivery_days"),
-        "supplier_delivery_source": result.get("supplier_delivery_source"),
-        "supplier_delivery_text": str(result.get("supplier_delivery_text") or "").strip()[:255] or None,
-        "supplier_delivery_date": str(result.get("supplier_delivery_date") or "").strip()[:32] or None,
+        "supplier_delivery_days": result.get("supplier_delivery_days") if delivery_confirmed else None,
+        "supplier_delivery_source": result.get("supplier_delivery_source") if delivery_confirmed else None,
+        "supplier_delivery_text": (str(result.get("supplier_delivery_text") or "").strip()[:255] or None) if delivery_confirmed else None,
+        "supplier_delivery_date": (str(result.get("supplier_delivery_date") or "").strip()[:32] or None) if delivery_confirmed else None,
+        "supplier_delivery_error": str(result.get("supplier_delivery_error") or "").strip()[:4000] or None,
         "supplier_offer_sku": result.get("supplier_offer_sku"),
         "supplier_seller_name": result.get("supplier_seller_name") or "Ozon",
         "supplier_seller_rating": result.get("supplier_seller_rating"),
@@ -850,7 +868,7 @@ def _supplier_payload(result: dict, *, fallback_url: str) -> dict:
         "image_match": {"status": "OPERATOR_CONFIRMED"},
         "manual_override": True,
         "visual_review_required": False,
-        "validated": True,
+        "validated": delivery_confirmed,
         "validation_source": "manual_exact_product_page",
     }
 
@@ -912,48 +930,47 @@ def _persist_new_card_prepare(db: Session, *, job: ProductTestJob, result: dict)
     item = db.scalar(
         select(ProductTestItem).where(
             ProductTestItem.workspace_id == job.workspace_id,
-            ProductTestItem.merchant_sku == sku,
+            ProductTestItem.kaspi_product_id == f"NEW-{sku}"[:64],
         ).with_for_update()
     )
-    if item is not None and not _is_new_card_item(item):
-        raise ValueError("SKU уже занят другим заданием Теста товаров")
+    if item is None:
+        occupied_sku = db.scalar(select(ProductTestItem.id).where(
+            ProductTestItem.workspace_id == job.workspace_id,
+            ProductTestItem.merchant_sku == sku,
+        ).limit(1))
+        if occupied_sku is not None:
+            raise ValueError("SKU уже занят другим заданием Теста товаров")
     if item is not None and _kaspi_submission(item):
         raise ValueError(
             "Этот SKU уже передавался Product Import; используйте сохранённый черновик и не создавайте второй маршрут"
         )
-    offers = {"mode": "new_card", "supplier": supplier, "new_card": draft}
-    values = {
-        "input_reference": source_url,
-        "kaspi_product_id": f"NEW-{sku}"[:64],
-        "merchant_sku": sku[:128],
-        "name": str(draft["title"])[:500],
-        "brand": str(draft.get("brand") or "")[:255] or None,
-        "image_url": normalize_product_image_url((draft.get("images") or [None])[0]),
-        "kaspi_url": "",
-        "supplier_url": source_url,
-        "offers_json": offers,
-        "status": "new_card_ready" if not draft["validation_errors"] else "new_card_draft",
-        "last_error": None,
-        "active": True,
-    }
     settings = _settings(db, job.workspace_id)
     if item is None:
         item = ProductTestItem(
             workspace_id=job.workspace_id,
-            observed_price_kzt=None,
-            test_price_kzt=None,
-            preorder_days=1,
+            kaspi_product_id=f"NEW-{sku}"[:64],
+            merchant_sku=sku[:128],
+            name=str(draft["title"])[:500],
+            brand=str(draft.get("brand") or "")[:255] or None,
+            image_url=normalize_product_image_url((draft.get("images") or [None])[0]),
+            kaspi_url="",
             stock_count=settings.stock_count,
             city_id=settings.city_id,
             zone_id=settings.zone_id,
-            **values,
         )
         db.add(item)
     else:
-        for key, value in values.items():
-            setattr(item, key, value)
+        draft = _new_card_draft(item)
+        draft["source_url"] = source_url
+    item.input_reference = source_url
+    item.supplier_url = source_url
+    item.offers_json = {**(item.offers_json or {}), "mode": "new_card", "supplier": supplier, "new_card": draft}
+    item.status = _new_card_draft_status(draft, supplier)
+    item.last_error = None
+    item.active = True
     db.flush()
     _refresh_upload_plan(item, settings)
+    job.item_id = item.id
     _finish_job(job, {"item_id": item.id, "sku": sku, "validation_errors": draft["validation_errors"]})
     db.commit()
     db.refresh(item)
@@ -984,7 +1001,7 @@ def _persist_new_card_mapping(db: Session, *, job: ProductTestJob, result: dict)
         draft["category_title"] = str(match.get("title") or "")[:500]
     draft["validation_errors"] = _new_card_draft_errors(draft)
     _set_new_card_draft(item, draft)
-    item.status = "new_card_ready" if not draft["validation_errors"] else "new_card_draft"
+    item.status = _new_card_draft_status(draft, (item.offers_json or {}).get("supplier") or {})
     item.last_error = None
     _finish_job(job, {"item_id": item.id, "validation_errors": draft["validation_errors"]})
     db.commit()
@@ -1884,7 +1901,7 @@ def update_product_test_new_card(
     item.name = str(draft.get("title") or item.name).strip()[:500]
     item.brand = str(draft.get("brand") or "").strip()[:255] or None
     item.image_url = normalize_product_image_url((draft.get("images") or [None])[0])
-    item.status = "new_card_ready" if not draft["validation_errors"] else "new_card_draft"
+    item.status = _new_card_draft_status(draft, (item.offers_json or {}).get("supplier") or {})
     item.last_error = None
     db.commit()
     db.refresh(item)
@@ -1982,8 +1999,10 @@ def create_product_test_new_card(item_id: int, db: Session = Depends(get_db), *,
         db.commit()
         raise HTTPException(status_code=409, detail="; ".join(errors[:8]))
     supplier = (item.offers_json or {}).get("supplier") or {}
-    if not supplier.get("validated") or _money(supplier.get("supplier_price_kzt")) is None:
+    if _money(supplier.get("supplier_price_kzt")) is None:
         raise HTTPException(status_code=409, detail="Ozon не подтвердил цену новой карточки")
+    if not supplier.get("validated") or not _new_card_delivery_confirmed(supplier):
+        raise HTTPException(status_code=409, detail="Ozon не подтвердил доставку. Повторите проверку по ссылке Ozon.")
     rocket = bool(payload and payload.rocket_enabled)
     item.offers_json = {**(item.offers_json or {}), "rocket_enabled": rocket}
     settings = _settings(db, workspace_id)

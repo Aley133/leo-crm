@@ -273,6 +273,7 @@ def _manual_url_candidate(
     url: str,
     *,
     product_ids: list[str],
+    need_delivery: bool,
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
     """Resolve the exact Ozon card so a manual URL still has a comparison photo."""
 
@@ -285,6 +286,7 @@ def _manual_url_candidate(
     queries = [*exact_ids, *([slug] if slug else [])]
     attempts: list[dict[str, Any]] = []
     seen_queries: set[str] = set()
+    first_match = None
     for query in queries:
         key = str(query).casefold()
         if key in seen_queries:
@@ -303,10 +305,14 @@ def _manual_url_candidate(
             candidate_id = str(candidate.get("sku") or "").strip()
             candidate_url_id = _product_id_from_ozon_url(str(candidate.get("ozon_url") or ""))
             if exact_id_set.intersection({candidate_id, candidate_url_id}):
-                return dict(candidate), attempts
+                days = candidate.get("delivery_days")
+                if not need_delivery or (type(days) is int and 0 <= days <= 60):
+                    return dict(candidate), attempts
+                if first_match is None:
+                    first_match = dict(candidate)
         if attempt.get("blocked"):
             break
-    return None, attempts
+    return first_match, attempts
 
 
 def _best_ozon_match(
@@ -764,7 +770,12 @@ def discover_popular_products(
     }
 
 
-def validate_supplier_url(url: str, *, product: dict[str, Any] | None = None) -> dict[str, Any]:
+def validate_supplier_url(
+    url: str,
+    *,
+    product: dict[str, Any] | None = None,
+    allow_unconfirmed_delivery: bool = False,
+) -> dict[str, Any]:
     """Validate an operator-selected Ozon card without changing its identity.
 
     A pasted URL is an explicit operator decision, so its public product ID is
@@ -839,17 +850,19 @@ def validate_supplier_url(url: str, *, product: dict[str, Any] | None = None) ->
         )
         if product_id and (not page_delivery_valid or not page_has_image):
             try:
-                search_candidate, search_attempts = _manual_url_candidate(
+                search_candidate, attempts = _manual_url_candidate(
                     client,
                     url,
                     product_ids=exact_product_ids,
+                    need_delivery=not page_delivery_valid,
                 )
+                search_attempts.extend(attempts)
             except Exception as exc:
-                search_attempts = [{
+                search_attempts.append({
                     "query": product_id,
                     "error": type(exc).__name__,
                     "items": 0,
-                }]
+                })
         search_days = (search_candidate or {}).get("delivery_days")
         search_delivery_valid = (
             isinstance(search_days, int) and not isinstance(search_days, bool)
@@ -988,6 +1001,7 @@ def validate_supplier_url(url: str, *, product: dict[str, Any] | None = None) ->
         delivery_text = exact_offer.get("delivery_text")
         delivery_date = exact_offer.get("delivery_date")
         delivery_source = "exact_seller_offer"
+    delivery_error = None
     if (
         not isinstance(delivery_days, int)
         or isinstance(delivery_days, bool)
@@ -1019,11 +1033,14 @@ def validate_supplier_url(url: str, *, product: dict[str, Any] | None = None) ->
                 diagnostic += f", {row['error']}"
             diagnostic_rows.append(diagnostic)
         diagnostics = "; ".join(diagnostic_rows)
-        raise RuntimeError(
+        delivery_error = (
             "По точной ссылке Ozon не найдена подтверждённая доставка. "
             f"Страница: HTTP {page_status}; {diagnostics or 'дополнительных данных нет'}. "
             "Срок не сохранён: ни один источник не подтвердил доставку выбранной карточки."
         )
+        if not allow_unconfirmed_delivery:
+            raise RuntimeError(delivery_error)
+        delivery_days = delivery_text = delivery_date = delivery_source = None
     exact_product_id = str(page_detail.get("product_id") or product_id or "").strip() or None
     return {
         "supplier_url": url,
@@ -1033,6 +1050,7 @@ def validate_supplier_url(url: str, *, product: dict[str, Any] | None = None) ->
         "supplier_delivery_text": delivery_text,
         "supplier_delivery_date": delivery_date,
         "supplier_delivery_source": delivery_source,
+        "supplier_delivery_error": delivery_error,
         "supplier_offer_sku": exact_product_id,
         "supplier_seller_name": str((exact_offer or {}).get("seller_name") or "Ozon"),
         "supplier_seller_rating": (exact_offer or {}).get("seller_rating"),
@@ -1052,5 +1070,5 @@ def validate_supplier_url(url: str, *, product: dict[str, Any] | None = None) ->
         "manual_override": True,
         "visual_review_required": False,
         "price_confirmed": True,
-        "validated": True,
+        "validated": delivery_error is None,
     }

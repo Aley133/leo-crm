@@ -169,6 +169,7 @@ const renderSubmissions = (submissions) => {
 const newCardStatus = (item, mappingBusy = false) => ({
   new_card_draft: "Нужно проверить и заполнить обязательные поля",
   new_card_ready: "Черновик готов к Product Import",
+  new_card_waiting_delivery: "Черновик сохранён · Ozon не подтвердил доставку",
   new_card_mapping: mappingBusy ? "Product Test Agent загружает поля категории" : "Поля категории загружены — карточку можно создавать",
   new_card_importing: "Kaspi выполняет Product Import",
   new_card_moderation: "Принято Kaspi, ожидаем masterSku",
@@ -242,7 +243,7 @@ const withLocalNewCardDraft = (item) => {
   };
 };
 
-const newCardRow = (item, activeJobTypes = new Set()) => {
+const newCardRow = (item, activeJobTypes = new Set(), checkingDelivery = false) => {
   const draft = item.offers?.new_card || {};
   const supplier = item.offers?.supplier || {};
   const locked = ["new_card_importing", "new_card_moderation", "enrolled_fast_dumping"].includes(item.status);
@@ -252,7 +253,9 @@ const newCardRow = (item, activeJobTypes = new Set()) => {
   const categories = draft.categories || [];
   const attributes = draft.attributes || [];
   const displayImage = draft.images?.[0] || supplier.supplier_image_url || item.image_url || "";
-  const delivery = supplier.supplier_delivery_text || (supplier.supplier_delivery_days != null ? `${supplier.supplier_delivery_days} дн.` : "—");
+  const days = supplier.supplier_delivery_days;
+  const hasDelivery = supplier.validated && !supplier.supplier_delivery_error && Number.isInteger(days) && days >= 0 && days <= 60;
+  const delivery = hasDelivery ? (supplier.supplier_delivery_text || `${supplier.supplier_delivery_days} дн.`) : "Не подтверждена";
   const categoryList = categories.map((row) => `<option value="${escapeHtml(row.code)}">${escapeHtml(row.title)}</option>`).join("");
   const images = (draft.images || []).map((url, index) => `<label class="new-card-image"><img src="${escapeHtml(url)}" alt="Фото Ozon ${index + 1}" loading="lazy" referrerpolicy="no-referrer"><span><input class="new-card-image-use" type="checkbox" data-url="${escapeHtml(url)}" ${index < 10 ? "checked" : ""} ${editingLocked ? "disabled" : ""}> использовать</span></label>`).join("");
   const attrRows = attributes.map((row, index) => {
@@ -267,7 +270,7 @@ const newCardRow = (item, activeJobTypes = new Set()) => {
     <div class="new-card-summary">
       ${displayImage ? `<img src="${escapeHtml(displayImage)}" alt="${escapeHtml(item.name)}" loading="lazy" referrerpolicy="no-referrer">` : '<div class="market-image-placeholder">Нет фото</div>'}
       <div><strong>${escapeHtml(item.name)}</strong><small>${escapeHtml([item.brand, draft.sku].filter(Boolean).join(" · "))}</small><a href="${escapeHtml(item.supplier_url || "")}" target="_blank" rel="noopener">Открыть Ozon ↗</a></div>
-      <div class="new-card-plan"><span>Ozon: <strong>${money(supplier.supplier_price_kzt)}</strong></span><span>доставка: <strong>${escapeHtml(delivery)}</strong></span><span>Kaspi: <strong>${money(item.test_price_kzt)}</strong></span><span>preOrder: <strong>${Math.max(1, Number(item.preorder_days || 1))} дн.</strong></span></div>
+      <div class="new-card-plan"><span>Ozon: <strong>${money(supplier.supplier_price_kzt)}</strong></span><span>доставка: <strong>${escapeHtml(delivery)}</strong></span><span>Kaspi: <strong>${money(item.test_price_kzt)}</strong></span><span>preOrder: <strong>${hasDelivery ? `${item.preorder_days} дн.` : "—"}</strong></span></div>
       <span class="new-card-status">${escapeHtml(newCardStatus(item, mappingBusy))}</span>
     </div>
     <div class="new-card-fields">
@@ -282,7 +285,8 @@ const newCardRow = (item, activeJobTypes = new Set()) => {
     <details class="new-card-attributes" open><summary><strong>Поля Kaspi (${attributes.length})</strong></summary><div class="new-card-attributes-scroll"><table><thead><tr><th>Поле</th><th>Значение</th><th>Источник Ozon</th></tr></thead><tbody>${attrRows}</tbody></table></div></details>
     <div class="new-card-errors ${errors.length ? "" : "ok"}">${errors.length ? errors.map((value) => `<span>${escapeHtml(value)}</span>`).join("") : "Все обязательные поля заполнены"}</div>
     <div class="new-card-action-message ${mappingBusy ? "pending" : ""}">${mappingBusy ? "Поля категории загружаются. После завершения кнопка создания включится автоматически." : ""}</div>
-    <div class="new-card-actions"><label><span>🚀 Полная автоматизация</span><input class="new-card-rocket" type="checkbox" ${rocketChoices.get(Number(item.id)) ?? item.offers?.rocket_enabled ? "checked" : ""} ${editingLocked ? "disabled" : ""}></label><button class="button new-card-save" type="button" ${editingLocked ? "disabled" : ""}>Сохранить черновик</button><button class="button new-card-remap" type="button" ${editingLocked ? "disabled" : ""}>Загрузить поля категории</button><button class="button new-card-create" type="button" ${editingLocked || errors.length ? "disabled" : ""}>${mappingBusy ? "Ожидаем поля категории…" : "Создать новую карточку Kaspi"}</button></div>
+    ${supplier.supplier_delivery_error ? `<details><summary>Почему не подтверждена доставка</summary><p>${escapeHtml(supplier.supplier_delivery_error)}</p></details>` : ""}
+    <div class="new-card-actions"><label><span>🚀 Полная автоматизация</span><input class="new-card-rocket" type="checkbox" ${rocketChoices.get(Number(item.id)) ?? item.offers?.rocket_enabled ? "checked" : ""} ${editingLocked ? "disabled" : ""}></label><button class="button new-card-save" type="button" ${editingLocked ? "disabled" : ""}>Сохранить черновик</button><button class="button new-card-remap" type="button" ${editingLocked ? "disabled" : ""}>Загрузить поля категории</button>${hasDelivery ? "" : `<button class="button new-card-recheck" type="button" ${editingLocked || checkingDelivery ? "disabled" : ""}>${checkingDelivery ? "Проверяем доставку…" : "Перепроверить доставку Ozon"}</button>`}<button class="button new-card-create" type="button" ${editingLocked || errors.length || !hasDelivery ? "disabled" : ""}>${mappingBusy ? "Ожидаем поля категории…" : "Создать новую карточку Kaspi"}</button></div>
   </article>`;
 };
 
@@ -305,12 +309,33 @@ const renderNewCards = (items, jobs) => {
     if (!activeByItem.has(key)) activeByItem.set(key, new Set());
     activeByItem.get(key).add(job.job_type);
   });
-  list.innerHTML = renderedItems.map((item) => newCardRow(item, activeByItem.get(String(item.id)) || new Set())).join("");
-  empty.classList.toggle("hidden", items.length > 0);
+  const preparations = jobs.filter((job) => job.job_type === "prepare_new_card");
+  const latest = preparations[0];
+  const currentId = latest?.status === "succeeded" ? String(latest.item_id || latest.result?.item_id || "") : "";
+  const current = currentNewCards.get(currentId) || renderedItems.find((item) => item.supplier_url === latest?.reference);
+  const renderDraft = (item) => newCardRow(
+    item, activeByItem.get(String(item.id)) || new Set(),
+    preparations.some((job) => job.reference === item.supplier_url && ["queued", "leased"].includes(job.status)),
+  );
+  const other = renderedItems.filter((item) => item !== current);
+  const otherOpen = list.querySelector("#other-new-cards")?.open ?? !latest;
+  list.innerHTML = (current ? renderDraft(current) : "") + (other.length
+    ? `<details id="other-new-cards" ${otherOpen ? "open" : ""}><summary>Другие черновики (${other.length})</summary><div class="new-card-list">${other.map(renderDraft).join("")}</div></details>`
+    : "");
+  empty.classList.toggle("hidden", items.length > 0 || Boolean(latest));
   const types = new Set(["prepare_new_card", "map_new_card_category", "create_new_card", "confirm_new_card"]);
-  const relevant = jobs.filter((job) => types.has(job.job_type) && ["queued", "leased", "failed"].includes(job.status)).slice(0, 6);
+  const relevant = jobs.filter((job) => types.has(job.job_type)
+    && ["queued", "leased", "failed"].includes(job.status)
+    && (job.job_type !== "prepare_new_card" || job === latest || job.status !== "failed")).slice(0, 6);
   const labels = {prepare_new_card:"Чтение новой карточки Ozon", map_new_card_category:"Поля категории Kaspi", create_new_card:"Product Import Kaspi", confirm_new_card:"Ожидание masterSku"};
-  jobList.innerHTML = relevant.map((job) => `<div class="job ${job.status === "failed" ? "failed" : "pending"}"><strong>${escapeHtml(labels[job.job_type] || job.job_type)}</strong> · ${job.status === "leased" ? "Product Test Agent выполняет" : job.status === "queued" ? (job.job_type === "confirm_new_card" ? "ожидает следующей проверки Kaspi" : "ожидает Product Test Agent") : escapeHtml(job.error_message || "ошибка")}</div>`).join("");
+  jobList.innerHTML = relevant.map((job) => {
+    const sku = job.job_type === "prepare_new_card" ? String(job.reference || "").split(/[?#]/, 1)[0].match(/(?:-|\/)(\d{6,})\/?$/)?.[1] : "";
+    const label = [labels[job.job_type] || job.job_type, `#${job.id}`, sku && `Ozon ${sku}`].filter(Boolean).join(" · ");
+    const status = job.status === "leased" ? "Product Test Agent выполняет" : job.status === "queued"
+      ? (job.job_type === "confirm_new_card" ? "ожидает следующей проверки Kaspi" : "ожидает Product Test Agent")
+      : (job.error_message || "ошибка");
+    return `<div class="job ${job.status === "failed" ? "failed" : "pending"}"><strong>${escapeHtml(label)}</strong> · ${escapeHtml(status)}</div>`;
+  }).join("");
   if (relevant.some((job) => ["queued", "leased"].includes(job.status) && job.job_type !== "confirm_new_card")) scheduleRefresh(3000);
 };
 
@@ -614,6 +639,16 @@ document.querySelector("#new-cards")?.addEventListener("click", async (event) =>
   const card = event.target.closest(".new-card-editor");
   const button = event.target.closest("button");
   if (!card || !button) return;
+  if (button.classList.contains("new-card-recheck")) {
+    const item = currentNewCards.get(String(card.dataset.id));
+    if (!item?.supplier_url) return;
+    setBusy(button, true, "Проверяем доставку…");
+    try {
+      await request("/api/product-test/new-cards/prepare", {method:"POST", body:JSON.stringify({supplier_url:item.supplier_url})});
+      await load();
+    } catch (error) { notify(error.message, "error"); } finally { setBusy(button, false, ""); }
+    return;
+  }
   const payload = collectNewCard(card);
   const itemId = String(card.dataset.id);
   const pendingTimer = newCardSaveTimers.get(itemId);
