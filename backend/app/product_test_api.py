@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import hashlib
-from datetime import UTC, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from threading import Lock
 from typing import Literal
@@ -31,6 +31,7 @@ from .product_images import normalize_product_image_url
 from .product_test_models import ProductTestItem, ProductTestJob, ProductTestSettings, ProductTestExclusion
 from tools.product_discovery.exclusions import normalize_brand
 from .product_test_pricing import choose_initial_offer_price
+from .supplier_adapters.delivery_normalizer import KAZAKHSTAN_TZ
 from .suppliers import ProductBinding, Supplier, SupplierProduct
 from .workspace_context import current_workspace_id, workspace_context
 DEFAULT_CITY_ID = "196220100"
@@ -103,6 +104,10 @@ class ProductTestSettingsUpdate(BaseModel):
 
 class ProductTestAddRequest(BaseModel):
     rocket_enabled: bool = False
+
+
+class ProductTestNewCardCreateRequest(ProductTestAddRequest):
+    manual_delivery_date: date | None = None
 
 
 class SupplierUrlRequest(BaseModel):
@@ -1960,7 +1965,12 @@ def map_product_test_new_card_category(
 
 
 @router.post("/new-cards/{item_id}/create")
-def create_product_test_new_card(item_id: int, db: Session = Depends(get_db), *, payload: ProductTestAddRequest | None = None) -> dict:
+def create_product_test_new_card(
+    item_id: int,
+    db: Session = Depends(get_db),
+    *,
+    payload: ProductTestNewCardCreateRequest | None = None,
+) -> dict:
     workspace_id = current_workspace_id()
     item = db.scalar(
         select(ProductTestItem).where(
@@ -2001,10 +2011,30 @@ def create_product_test_new_card(item_id: int, db: Session = Depends(get_db), *,
     supplier = (item.offers_json or {}).get("supplier") or {}
     if _money(supplier.get("supplier_price_kzt")) is None:
         raise HTTPException(status_code=409, detail="Ozon не подтвердил цену новой карточки")
-    if not supplier.get("validated") or not _new_card_delivery_confirmed(supplier):
-        raise HTTPException(status_code=409, detail="Ozon не подтвердил доставку. Повторите проверку по ссылке Ozon.")
+    manual_delivery = supplier.get("supplier_delivery_source") == "operator_confirmed_ozon_date"
+    if manual_delivery or not supplier.get("validated") or not _new_card_delivery_confirmed(supplier):
+        delivery_date = payload.manual_delivery_date if payload is not None else None
+        if delivery_date is None and manual_delivery and supplier.get("supplier_delivery_date"):
+            delivery_date = date.fromisoformat(supplier["supplier_delivery_date"])
+        if delivery_date is None:
+            raise HTTPException(
+                status_code=409,
+                detail="Укажите дату доставки, которую Ozon показывает по вашей ссылке, или нажмите «Перепроверить доставку Ozon».",
+            )
+        delivery_days = (delivery_date - _now().astimezone(KAZAKHSTAN_TZ).date()).days
+        if not 0 <= delivery_days <= 60:
+            raise HTTPException(status_code=409, detail="Укажите актуальную дату доставки Ozon в пределах ближайших 60 дней.")
+        supplier = {
+            **supplier,
+            "validated": True,
+            "supplier_delivery_days": delivery_days,
+            "supplier_delivery_date": delivery_date.isoformat(),
+            "supplier_delivery_source": "operator_confirmed_ozon_date",
+            "supplier_delivery_text": f"{delivery_date:%d.%m.%Y} · указано вручную",
+            "supplier_delivery_error": None,
+        }
     rocket = bool(payload and payload.rocket_enabled)
-    item.offers_json = {**(item.offers_json or {}), "rocket_enabled": rocket}
+    item.offers_json = {**(item.offers_json or {}), "supplier": supplier, "rocket_enabled": rocket}
     settings = _settings(db, workspace_id)
     pricing = _refresh_upload_plan(item, settings)
     if pricing is None or item.test_price_kzt is None:

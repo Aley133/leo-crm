@@ -37,6 +37,7 @@ document.addEventListener("change", event => {
   if (card) rocketChoices.set(Number(card.dataset.id), event.target.checked);
 });
 const localNewCardDrafts = new Map();
+const manualDeliveryDates = new Map();
 const newCardSaveTimers = new Map();
 const newCardSaveVersions = new Map();
 const newCardSaveChains = new Map();
@@ -255,7 +256,9 @@ const newCardRow = (item, activeJobTypes = new Set(), checkingDelivery = false) 
   const displayImage = draft.images?.[0] || supplier.supplier_image_url || item.image_url || "";
   const days = supplier.supplier_delivery_days;
   const hasDelivery = supplier.validated && !supplier.supplier_delivery_error && Number.isInteger(days) && days >= 0 && days <= 60;
-  const delivery = hasDelivery ? (supplier.supplier_delivery_text || `${supplier.supplier_delivery_days} дн.`) : "Не подтверждена";
+  const deliveryIsManual = supplier.supplier_delivery_source === "operator_confirmed_ozon_date";
+  const manualDate = manualDeliveryDates.get(String(item.id)) ?? (deliveryIsManual ? supplier.supplier_delivery_date : "");
+  const delivery = hasDelivery ? (supplier.supplier_delivery_text || `${days} дн.`) : "Не подтверждена";
   const categoryList = categories.map((row) => `<option value="${escapeHtml(row.code)}">${escapeHtml(row.title)}</option>`).join("");
   const images = (draft.images || []).map((url, index) => `<label class="new-card-image"><img src="${escapeHtml(url)}" alt="Фото Ozon ${index + 1}" loading="lazy" referrerpolicy="no-referrer"><span><input class="new-card-image-use" type="checkbox" data-url="${escapeHtml(url)}" ${index < 10 ? "checked" : ""} ${editingLocked ? "disabled" : ""}> использовать</span></label>`).join("");
   const attrRows = attributes.map((row, index) => {
@@ -284,9 +287,10 @@ const newCardRow = (item, activeJobTypes = new Set(), checkingDelivery = false) 
     <details class="new-card-images" open><summary><strong>Фото Ozon (${(draft.images || []).length})</strong></summary><div>${images || '<span class="muted">Фото не найдены</span>'}</div></details>
     <details class="new-card-attributes" open><summary><strong>Поля Kaspi (${attributes.length})</strong></summary><div class="new-card-attributes-scroll"><table><thead><tr><th>Поле</th><th>Значение</th><th>Источник Ozon</th></tr></thead><tbody>${attrRows}</tbody></table></div></details>
     <div class="new-card-errors ${errors.length ? "" : "ok"}">${errors.length ? errors.map((value) => `<span>${escapeHtml(value)}</span>`).join("") : "Все обязательные поля заполнены"}</div>
-    <div class="new-card-action-message ${mappingBusy ? "pending" : ""}">${mappingBusy ? "Поля категории загружаются. После завершения кнопка создания включится автоматически." : ""}</div>
+    ${!hasDelivery || deliveryIsManual ? `<div class="new-card-fields"><label class="wide"><span>Дата доставки из Ozon</span><input name="manual_delivery_date" type="date" value="${escapeHtml(manualDate || "")}" ${editingLocked ? "disabled" : ""}><small>Укажите дату, которую Ozon показывает по этой ссылке для вашего адреса. CRM добавит буфер предзаказа из настроек.</small></label></div>` : ""}
+    <div class="new-card-action-message ${mappingBusy ? "pending" : ""}" role="status">${mappingBusy ? "Поля категории загружаются. После завершения можно будет отправить карточку." : ""}</div>
     ${supplier.supplier_delivery_error ? `<details><summary>Почему не подтверждена доставка</summary><p>${escapeHtml(supplier.supplier_delivery_error)}</p></details>` : ""}
-    <div class="new-card-actions"><label><span>🚀 Полная автоматизация</span><input class="new-card-rocket" type="checkbox" ${rocketChoices.get(Number(item.id)) ?? item.offers?.rocket_enabled ? "checked" : ""} ${editingLocked ? "disabled" : ""}></label><button class="button new-card-save" type="button" ${editingLocked ? "disabled" : ""}>Сохранить черновик</button><button class="button new-card-remap" type="button" ${editingLocked ? "disabled" : ""}>Загрузить поля категории</button>${hasDelivery ? "" : `<button class="button new-card-recheck" type="button" ${editingLocked || checkingDelivery ? "disabled" : ""}>${checkingDelivery ? "Проверяем доставку…" : "Перепроверить доставку Ozon"}</button>`}<button class="button new-card-create" type="button" ${editingLocked || errors.length || !hasDelivery ? "disabled" : ""}>${mappingBusy ? "Ожидаем поля категории…" : "Создать новую карточку Kaspi"}</button></div>
+    <div class="new-card-actions"><label><span>🚀 Полная автоматизация</span><input class="new-card-rocket" type="checkbox" ${rocketChoices.get(Number(item.id)) ?? item.offers?.rocket_enabled ? "checked" : ""} ${editingLocked ? "disabled" : ""}></label><button class="button new-card-save" type="button" ${editingLocked ? "disabled" : ""}>Сохранить черновик</button><button class="button new-card-remap" type="button" ${editingLocked ? "disabled" : ""}>Загрузить поля категории</button>${hasDelivery ? "" : `<button class="button new-card-recheck" type="button" ${editingLocked || checkingDelivery ? "disabled" : ""}>${checkingDelivery ? "Проверяем доставку…" : "Перепроверить доставку Ozon"}</button>`}<button class="button new-card-create" type="button" ${editingLocked ? "disabled" : ""}>${mappingBusy ? "Ожидаем поля категории…" : "Создать новую карточку Kaspi"}</button></div>
   </article>`;
 };
 
@@ -627,6 +631,10 @@ document.querySelector("#items")?.addEventListener("input", (event) => {
 document.querySelector("#new-cards")?.addEventListener("input", (event) => {
   const card = event.target.closest(".new-card-editor");
   if (!card || event.target.disabled) return;
+  if (event.target.name === "manual_delivery_date") {
+    manualDeliveryDates.set(String(card.dataset.id), event.target.value);
+    return;
+  }
   scheduleNewCardAutosave(card);
 });
 document.querySelector("#new-cards")?.addEventListener("change", (event) => {
@@ -676,9 +684,17 @@ document.querySelector("#new-cards")?.addEventListener("click", async (event) =>
       await request(`/api/product-test/new-cards/${card.dataset.id}/map-category`, {method:"POST", body:JSON.stringify({category:payload.category})});
       notify("Product Test Agent загружает реальные поля и enum-значения выбранной категории Kaspi.", "success");
     } else if (button.classList.contains("new-card-create")) {
-      await request(`/api/product-test/new-cards/${card.dataset.id}/create`, {method:"POST", body:JSON.stringify({rocket_enabled:card.querySelector(".new-card-rocket")?.checked || false})});
-      notify("Новая карточка передана Product Import. После detailed result агент сам дождётся masterSku, создаст оффер и подключит существующие Мониторинг и Fast Dumping.", "success");
-      notifyInline("Создание запущено. Карточка перенесена в список ожидания Kaspi.", "success");
+      const queued = await request(`/api/product-test/new-cards/${itemId}/create`, {
+        method:"POST",
+        body:JSON.stringify({
+          rocket_enabled:card.querySelector(".new-card-rocket")?.checked || false,
+          manual_delivery_date:card.querySelector('[name="manual_delivery_date"]')?.value || null,
+        }),
+      });
+      manualDeliveryDates.delete(itemId);
+      await load();
+      notify(`Выгрузка поставлена в очередь Product Test Agent · задание #${queued.job.id}.`, "success");
+      return;
     } else {
       notify("Черновик новой карточки сохранён.", "success");
     }

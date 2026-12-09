@@ -19,6 +19,7 @@ from backend.app import kaspi_product_photo
 from backend.app.product_test_api import (
     ProductDiscoveryRequest,
     ProductTestNewCardRequest,
+    ProductTestNewCardCreateRequest,
     ProductTestNewCardCategoryRequest,
     ProductTestNewCardUpdate,
     ProductTestAgentHeartbeat,
@@ -697,8 +698,8 @@ def test_product_test_ui_uses_local_fast_agent() -> None:
     assert '@router.get("/crm/add-product"' in ui
     assert 'data-product-test-page="product-test"' in test_html
     assert 'data-product-test-page="add-product"' in add_html
-    assert 'product-test.js?v=20261209-1' in test_html
-    assert 'product-test.js?v=20261209-1' in add_html
+    assert 'product-test.js?v=20261209-2' in test_html
+    assert 'product-test.js?v=20261209-2' in add_html
     assert ui.count('headers={"Cache-Control": "no-store"}') >= 3
     assert 'id="discover-form"' in test_html
     assert 'id="discover-mode"' in test_html
@@ -2801,7 +2802,8 @@ def test_product_photos_are_lazy_in_core_crm_surfaces() -> None:
     assert ".product-thumb,.order-product-photo,.product-photo,.fast-product-photo,.dumping-product-photo{width:100px;height:100px" in photo_css
 
 
-def test_new_card_keeps_draft_until_exact_delivery_is_confirmed(db_session) -> None:
+@pytest.mark.parametrize("manual_delivery", [False, True])
+def test_new_card_keeps_draft_until_exact_delivery_is_confirmed(db_session, monkeypatch, manual_delivery) -> None:
     _seed_agent_account(db_session)
     identity = ProductTestAgentIdentity(
         agent_id="product-test-w1", agent_kind="product_test", workspace_id=1, merchant_uid="merchant-1"
@@ -2841,13 +2843,32 @@ def test_new_card_keeps_draft_until_exact_delivery_is_confirmed(db_session) -> N
     assert item["test_price_kzt"] is None
     assert item["offers"]["new_card"]["images"] == draft["images"]
     assert item["offers"]["supplier"]["supplier_delivery_error"] == "Срок Ozon не найден"
-    with pytest.raises(HTTPException, match="Ozon не подтвердил доставку"):
+    with pytest.raises(HTTPException, match="Укажите дату доставки"):
         create_product_test_new_card(item_id, db_session)
 
     edited = update_product_test_new_card(
         item_id, ProductTestNewCardUpdate(sku="D3-custom", title="Витамин D3, капсулы"), db_session
     )
     assert edited["status"] == "new_card_waiting_delivery"
+    if manual_delivery:
+        # At 20:00 UTC the calendar date in Kazakhstan is already tomorrow.
+        monkeypatch.setattr(product_test_api, "_now", lambda: datetime(2026, 12, 9, 20, tzinfo=UTC))
+        with pytest.raises(HTTPException, match="актуальную дату доставки"):
+            create_product_test_new_card(
+                item_id, db_session, payload=ProductTestNewCardCreateRequest(manual_delivery_date=date(2026, 12, 9))
+            )
+        queued = create_product_test_new_card(
+            item_id, db_session, payload=ProductTestNewCardCreateRequest(manual_delivery_date=date(2026, 12, 13))
+        )
+        assert queued["job"]["job_type"] == "create_new_card"
+        assert queued["item"]["preorder_days"] == 4
+        supplier = queued["item"]["offers"]["supplier"]
+        assert supplier["supplier_delivery_date"] == "2026-12-13"
+        assert supplier["supplier_delivery_source"] == "operator_confirmed_ozon_date"
+        assert supplier["supplier_delivery_days"] == 3
+        assert Decimal(supplier["supplier_price_kzt"]) == Decimal("4200.00")
+        assert queued["item"]["offers"]["new_card"]["sku"] == "D3-custom"
+        return
     confirmed = prepare({**price, "validated": True, "supplier_delivery_days": 0})["item"]
     assert confirmed["id"] == item_id
     assert confirmed["status"] == "new_card_ready"
