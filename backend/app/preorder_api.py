@@ -4,6 +4,7 @@ import re
 from hashlib import sha256
 from decimal import Decimal
 from urllib.parse import urlsplit
+from typing import Annotated, Literal
 from xml.etree import ElementTree
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -393,7 +394,23 @@ def list_all_preorder_offers(db: Session = Depends(get_db), request: Request = N
 
 
 class PreorderAction(BaseModel):
-    action: str = Field(pattern="^(disable|withdraw)$")
+    action: Literal["disable", "withdraw", "restore"]
+
+
+class BulkPreorderAction(BaseModel):
+    action: Literal["pause", "restore"]
+    workspace_id: int = Field(ge=1)
+    row_keys: list[Annotated[str, Field(min_length=1, max_length=140)]] = Field(min_length=1, max_length=25)
+
+
+@router.post("/bulk-actions")
+def manage_preorders_bulk(payload: BulkPreorderAction, db: Session = Depends(get_db)):
+    from .preorder_bulk import run_bulk_action
+
+    workspace = current_workspace_id()
+    if payload.workspace_id != workspace:
+        raise HTTPException(409, "Активный магазин изменился. Откройте нужный магазин и повторите.")
+    return run_bulk_action(db, workspace, payload.action, payload.row_keys)
 
 
 @router.post("/{item_id}/actions")
@@ -406,6 +423,12 @@ def manage_preorder(item_id: int, payload: PreorderAction, db: Session = Depends
         ProductTestItem.id == item_id, _preorder_visibility()).with_for_update())
     if item is None:
         raise HTTPException(404, "Предзаказ не найден в текущем магазине")
+    if payload.action == "restore":
+        from .preorder_bulk import queue_bulk_restore
+
+        job = queue_bulk_restore(db, workspace, item.id)
+        db.commit()
+        return {"item": _item_payload(item), "job": job}
     if db.scalar(select(ProductTestJob.id).where(ProductTestJob.workspace_id == workspace,
         ProductTestJob.item_id == item_id, ProductTestJob.status.in_(("queued", "leased"))).limit(1)):
         raise HTTPException(409, "Дождитесь завершения текущей операции Kaspi")
@@ -460,9 +483,13 @@ def complete_preorder_withdrawal(db, *, job, result):
         raise ValueError("Kaspi не подтвердил снятие точного SKU с продажи")
     item = db.scalar(select(ProductTestItem).where(ProductTestItem.id == job.item_id,
         ProductTestItem.workspace_id == job.workspace_id).with_for_update())
-    item.status = "sale_removed"
-    item.active = False
-    item.last_error = None
+    if job.options_json.get("bulk_preorder_pause"):
+        from .preorder_bulk import _mark_removed
+        _mark_removed(item)
+    else:
+        item.status = "sale_removed"
+        item.active = False
+        item.last_error = None
     _finish_job(job, result)
     db.commit()
     return {"job": _job_payload(job)}
@@ -473,7 +500,7 @@ def connect_preorder(payload: PreorderRequest, db: Session = Depends(get_db)):
     return _connect_preorder(payload, db)
 
 
-def _connect_preorder(payload: PreorderRequest, db: Session, *, item_id: int | None = None):
+def _connect_preorder(payload: PreorderRequest, db: Session, *, item_id: int | None = None, restore_bulk: bool = False):
     from .product_test_api import _queue_job, _item_payload, _job_payload
 
     workspace = current_workspace_id()
@@ -555,13 +582,15 @@ def _connect_preorder(payload: PreorderRequest, db: Session, *, item_id: int | N
     item.status = "preorder_inspecting"
     item.active = False
     item.last_error = None
-    item.offers_json = {**(item.offers_json or {}), "mode": "manual_preorder", "manual_preorder": True,
-                        "source_sku": inspection_sku, "dump_enabled": payload.dump_enabled,
-                        "ozon_url": payload.ozon_url, "rocket_enabled": payload.rocket_enabled,
-                        "minimum_profit_kzt": payload.minimum_profit_kzt, "stock_mode": False, "management_disabled": False}
+    item.offers_json = {**(item.offers_json or {}), "source_sku": inspection_sku, "stock_mode": False}
+    if not restore_bulk:
+        item.offers_json = {**item.offers_json, "mode": "manual_preorder", "manual_preorder": True,
+                            "dump_enabled": payload.dump_enabled, "ozon_url": payload.ozon_url,
+                            "rocket_enabled": payload.rocket_enabled,
+                            "minimum_profit_kzt": payload.minimum_profit_kzt, "management_disabled": False}
     if existing_sku:
         item.offers_json = {**item.offers_json, "existing_merchant_sku": existing_sku}
-    if product:
+    if product and not restore_bulk:
         pause_pricing(db, product, item)
     job = _queue_job(
         db,
@@ -571,11 +600,12 @@ def _connect_preorder(payload: PreorderRequest, db: Session, *, item_id: int | N
         item_id=item.id,
         city_id=item.city_id,
         zone_id=item.zone_id,
-        options={"manual_preorder": True, "preorder_archive": True,
+        options={"manual_preorder": True, "preorder_archive": True, "restore_bulk": restore_bulk,
                  "master_sku": None if kaspi_id.startswith("sku:") else kaspi_id,
                  "source_sku": inspection_sku, "product_name": product.name if product else None},
     )
-    db.commit()
+    if not restore_bulk:
+        db.commit()
     return {"item": _item_payload(item), "job": _job_payload(job)}
 
 
@@ -626,10 +656,15 @@ def persist_preorder_inspection(db: Session, *, job: ProductTestJob, result: dic
         )
         .with_for_update()
     )
+    if job.options_json.get("bulk_preorder_pause"):
+        from .preorder_bulk import complete_bulk_pause_inspection
+        return complete_bulk_pause_inspection(db, job=job, item=item, result=result)
     master = str(result.get("kaspi_product_id") or "")
     unresolved = item is not None and item.kaspi_product_id != master
     catalog = result.get("catalog_state") or {}
     source_sku = (job.options_json or {}).get("source_sku")
+    if job.options_json.get("restore_bulk") and (not catalog.get("found") or catalog.get("sku") != source_sku):
+        raise ValueError("Kaspi не подтвердил точный Merchant SKU для возврата предзаказа")
     cabinet_proof = (catalog.get("found") and str(catalog.get("master_sku")) == master
                      and source_sku and source_sku in (catalog.get("sku"), catalog.get("master_sku")))
     if (item is None or not re.fullmatch(r"\d{5,18}", master)
@@ -711,7 +746,7 @@ def persist_preorder_inspection(db: Session, *, job: ProductTestJob, result: dic
             pass
     item.brand = str(result.get("brand") or item.brand or "")[:255] or None
     item.image_url = normalize_product_image_url(result.get("image_url")) or item.image_url
-    if product:
+    if product and not job.options_json.get("restore_bulk"):
         from .preorder_modes import pause_pricing
         pause_pricing(db, product, item)
     item.status = "adding_to_kaspi"
@@ -725,6 +760,7 @@ def persist_preorder_inspection(db: Session, *, job: ProductTestJob, result: dic
         zone_id=item.zone_id,
         options={
             "manual_preorder": True,
+            "restore_bulk": bool(job.options_json.get("restore_bulk")),
             "preorder_archive": bool((job.options_json or {}).get("preorder_archive")),
             "master_sku": item.kaspi_product_id,
             "merchant_sku": (item.offers_json or {}).get("existing_merchant_sku"),
@@ -888,8 +924,15 @@ def enroll_preorder(db: Session, *, job: ProductTestJob, result: dict):
         feed.source_xml = source_mirror
         feed.generated_at = _now()
     item.product_id = product.id
-    from .preorder_modes import activate_preorder_pricing
-    activate_preorder_pricing(db, product, item)
+    if job.options_json.get("restore_bulk"):
+        from .preorder_bulk import restore_bulk_pricing
+        restore_bulk_pricing(db, product, item)
+    else:
+        from .preorder_modes import activate_preorder_pricing
+        activate_preorder_pricing(db, product, item)
+    if (item.offers_json or {}).get("bulk_pause_state"):
+        item.offers_json = {key: value for key, value in item.offers_json.items()
+                            if key not in {"bulk_pause_state", "bulk_pause_pricing"}}
     item.status = "preorder_connected"
     item.added_at = _now()
     item.last_error = None

@@ -9,6 +9,11 @@
   const editDialog = document.querySelector("#edit-dialog");
   const editMessage = document.querySelector("#edit-message");
   const editSave = document.querySelector("#edit-save");
+  const bulkButtons = {pause:document.querySelector("#pause-preorders"), restore:document.querySelector("#restore-preorders")};
+  const bulkStatus = document.querySelector("#preorder-bulk-status");
+  const bulkSkipped = document.querySelector("#preorder-bulk-skipped");
+  const bulkLabels = {pause:"Снять все предзаказы", restore:"Вернуть снятые предзаказы"};
+  let bulkBusy = false;
   let items = new Map();
   let editingId = null;
   let loading = false;
@@ -51,10 +56,20 @@
     document.querySelector(`#${prefix}dump`).addEventListener("change", sync);
     sync();
   }
+  const bulkRows = action => (inventoryData?.items || []).filter(item => item[`can_bulk_${action}`] && !item.pending);
+  const updateBulkButtons = () => {
+    for (const action of Object.keys(bulkButtons)) {
+      const count = bulkRows(action).length;
+      const control = bulkButtons[action];
+      control.disabled = bulkBusy || count === 0;
+      control.textContent = count ? `${bulkLabels[action]} (${count})` : bulkLabels[action];
+    }
+  };
   const render = data => {
     inventoryData = data;
     lastRefresh = Date.now();
     items = new Map(data.items.map(item => [item.row_key, item]));
+    updateBulkButtons();
     const required = data.required_agent_version || "1.1.28";
     const versionNumber = value => /^\d+\.\d+\.\d+$/.test(value || "") ? value.split(".").map(Number).reduce((n, part) => n * 1000 + part, 0) : 0;
     const archiveReady = (data.agent?.agents || []).some(agent => agent.online && versionNumber(agent.version) >= versionNumber(required));
@@ -62,7 +77,9 @@
     const groups = {all:"Все",active:"Активные",working:"В работе",attention:"Требуют внимания",stock:"Физический остаток",disabled:"Отключены / закончились"};
     const selected = document.querySelector("#preorder-filter").value;
     const query = document.querySelector("#connection-search").value.trim().toLocaleLowerCase("ru-RU");
-    const rows = data.items.filter(item => (selected === "all" || item.group === selected) && (!query || [item.name,item.merchant_sku,item.kaspi_product_id].join(" ").toLocaleLowerCase("ru-RU").includes(query)));
+    const rows = data.items.filter(item => (selected === "all" || item.group === selected
+      || (selected === "bulk_removed" && item.offers?.bulk_pause_state === "removed"))
+      && (!query || [item.name,item.merchant_sku,item.kaspi_product_id].join(" ").toLocaleLowerCase("ru-RU").includes(query)));
     const labels = {preorder_inspecting:"Чтение карточки",adding_to_kaspi:"Подключение к Kaspi",stock_trading:"Обычная торговля",ready_to_resume:"Можно выставить снова",preorder_connected:"Предзаказ",enrolled_fast_dumping:"Предзаказ",error:"Ошибка",preorder_disabled:"Управление отключено",preorder_withdrawing:"Снимается с продажи",sale_removed:"Снят с продажи"};
     const when = value => { const date = value ? new Date(value) : null; return date && !Number.isNaN(date.valueOf()) ? date.toLocaleString("ru-RU", {day:"2-digit",month:"2-digit",hour:"2-digit",minute:"2-digit"}) : ""; };
     const operationText = item => {
@@ -79,19 +96,60 @@
     };
     const money = value => value == null ? "—" : `${Number(value).toLocaleString("ru-RU")} ₸`;
     document.querySelector("#preorder-summary").innerHTML = Object.entries(groups).map(([key,label]) => `<button type="button" data-filter="${key}" aria-pressed="${selected === key}"><span>${label}</span><strong>${Number(data.summary[key === "all" ? "total" : key] || 0)}</strong></button>`).join("");
-    list.innerHTML = rows.length ? `<table class="preorder-table"><thead><tr><th scope="col">Товар</th><th scope="col">Цена</th><th scope="col">Предзаказ</th><th scope="col">Количество</th><th scope="col">Физ. остаток</th><th scope="col">Режим</th><th scope="col">Статус</th><th scope="col">Действия</th></tr></thead><tbody>${rows.map(item => `<tr class="preorder-row group-${escape(item.group)}"><td><div class="preorder-product">${item.image_url && /^https:\/\//.test(item.image_url) ? `<img src="${escape(item.image_url)}" alt="" loading="lazy" width="44" height="44">` : ""}<div><strong>${escape(item.name)}</strong><small>SKU ${escape(item.merchant_sku || "—")} · Kaspi ${escape(item.kaspi_product_id || "—")}</small><small>${escape(item.source_label)}${item.confirmed ? " · подтверждено" : " · требуется сверка"}${item.observed_at ? ` · ${escape(when(item.observed_at))}` : ""}</small></div></div></td><td class="preorder-number">${money(item.test_price_kzt)}</td><td class="preorder-number">${Number(item.preorder_days) > 0 ? `${Number(item.preorder_days)} дн.` : "—"}</td><td class="preorder-number">${item.stock_count == null ? "—" : `${Number(item.stock_count)} шт.`}</td><td class="preorder-number">${Number(item.physical_stock || 0)} шт.</td><td>${item.automation_mode === "rocket" ? "🚀 Автоматизация" : item.automation_enabled ? "Демпинг" : "Фиксированная цена"}</td><td><span class="preorder-badge">${escape(item.group === "working" ? "Ожидается подтверждение" : item.group === "attention" ? "Требует внимания" : labels[item.status] || groups[item.group])}</span>${item.pending ? `<small>${escape(operationText(item))}</small>` : ""}${item.last_error ? `<small class="preorder-error">${escape(item.last_error)}</small>` : ""}</td><td><div class="preorder-actions">${item.can_connect ? `<button class="button secondary" type="button" data-edit-preorder="${escape(item.row_key)}">${!item.id ? "Настроить" : ["ready_to_resume","sale_removed","preorder_disabled","error"].includes(item.status) ? "Выставить снова" : "Редактировать"}</button>` : ""}${item.id && !item.pending && item.status !== "preorder_disabled" ? `<button class="button secondary" type="button" data-action="disable" data-item="${Number(item.id)}">Отключить управление</button>` : ""}${item.id && item.product_id && !item.pending && item.status !== "sale_removed" ? `<button class="button secondary" type="button" data-action="withdraw" data-item="${Number(item.id)}">Снять с продажи</button>` : ""}${item.product_id ? `<a href="/crm/products/${Number(item.product_id)}">Открыть товар</a>` : ""}</div></td></tr>`).join("")}</tbody></table>` : '<p class="preorder-empty">Товары не найдены. Измените поиск или подключите карточку.</p>';
+    list.innerHTML = rows.length ? `<table class="preorder-table"><thead><tr><th scope="col">Товар</th><th scope="col">Цена</th><th scope="col">Предзаказ</th><th scope="col">Количество</th><th scope="col">Физ. остаток</th><th scope="col">Режим</th><th scope="col">Статус</th><th scope="col">Действия</th></tr></thead><tbody>${rows.map(item => `<tr class="preorder-row group-${escape(item.group)}"><td><div class="preorder-product">${item.image_url && /^https:\/\//.test(item.image_url) ? `<img src="${escape(item.image_url)}" alt="" loading="lazy" width="44" height="44">` : ""}<div><strong>${escape(item.name)}</strong><small>SKU ${escape(item.merchant_sku || "—")} · Kaspi ${escape(item.kaspi_product_id || "—")}</small><small>${escape(item.source_label)}${item.confirmed ? " · подтверждено" : " · требуется сверка"}${item.observed_at ? ` · ${escape(when(item.observed_at))}` : ""}</small></div></div></td><td class="preorder-number">${money(item.test_price_kzt)}</td><td class="preorder-number">${Number(item.preorder_days) > 0 ? `${Number(item.preorder_days)} дн.` : "—"}</td><td class="preorder-number">${item.stock_count == null ? "—" : `${Number(item.stock_count)} шт.`}</td><td class="preorder-number">${Number(item.physical_stock || 0)} шт.</td><td>${item.automation_mode === "rocket" ? "🚀 Автоматизация" : item.automation_enabled ? "Демпинг" : "Фиксированная цена"}</td><td><span class="preorder-badge">${escape(item.group === "working" ? "Ожидается подтверждение" : item.group === "attention" ? "Требует внимания" : labels[item.status] || groups[item.group])}</span>${item.pending ? `<small>${escape(operationText(item))}</small>` : ""}${item.last_error ? `<small class="preorder-error">${escape(item.last_error)}</small>` : ""}</td><td><div class="preorder-actions">${item.can_bulk_restore && !item.pending ? `<button class="button secondary" type="button" data-action="restore" data-item="${Number(item.id)}">Вернуть в предзаказ</button>` : ""}${item.can_connect && !item.offers?.bulk_pause_state ? `<button class="button secondary" type="button" data-edit-preorder="${escape(item.row_key)}">${!item.id ? "Настроить" : ["ready_to_resume","sale_removed","preorder_disabled","error"].includes(item.status) ? "Выставить снова" : "Редактировать"}</button>` : ""}${item.id && !item.offers?.bulk_pause_state && !item.pending && item.status !== "preorder_disabled" ? `<button class="button secondary" type="button" data-action="disable" data-item="${Number(item.id)}">Отключить управление</button>` : ""}${item.id && item.product_id && !item.offers?.bulk_pause_state && !item.pending && item.status !== "sale_removed" ? `<button class="button secondary" type="button" data-action="withdraw" data-item="${Number(item.id)}">Снять с продажи</button>` : ""}${item.product_id ? `<a href="/crm/products/${Number(item.product_id)}">Открыть товар</a>` : ""}</div></td></tr>`).join("")}</tbody></table>` : '<p class="preorder-empty">Товары не найдены. Измените поиск или подключите карточку.</p>';
     document.querySelector("#connection-count").textContent = `Всего товаров: ${data.summary.total} · показано: ${rows.length}`;
     const warnings = data.warnings || [];
     document.querySelector("#inventory-warning").textContent = warnings.join(" ");
     document.querySelector("#inventory-warning").classList.toggle("hidden", !warnings.length);
   };
+  for (const [action, control] of Object.entries(bulkButtons)) {
+    control.addEventListener("click", async () => {
+      const rows = bulkRows(action);
+      if (!rows.length || bulkBusy) return;
+      const workspaceId = window.LEOWorkspace.selectedId();
+      const prompt = action === "pause"
+        ? `Проверить и снять с продажи предзаказы текущего магазина (${rows.length})? Товары с физическим остатком останутся в продаже.`
+        : `Вернуть на Kaspi предзаказы, снятые этой кнопкой (${rows.length})?`;
+      if (!window.confirm(prompt)) return;
+      bulkBusy = true;
+      updateBulkButtons();
+      bulkSkipped.classList.add("hidden");
+      const failures = [];
+      let queued = 0;
+      try {
+        for (let i = 0; i < rows.length; i += 25) {
+          bulkStatus.textContent = `Отправляю задания · поставлено в очередь ${queued} из ${rows.length}.`;
+          const batch = rows.slice(i, i + 25);
+          const response = await request("/api/preorder/bulk-actions", {method:"POST",
+            body:JSON.stringify({action, workspace_id:workspaceId, row_keys:batch.map(item => item.row_key)})});
+          queued += response.queued.length;
+          failures.push(...response.skipped);
+        }
+        bulkStatus.textContent = `В очереди ${queued} · пропущено ${failures.length}. Статус по каждому товару обновится после ответа Kaspi.`;
+      } catch (error) {
+        bulkStatus.textContent = `В очереди ${queued} · отправка остановилась. ${error.message}`;
+      } finally {
+        const reasons = failures.map(row => {
+          const li = document.createElement("li");
+          li.textContent = `${row.name} — ${row.reason}`;
+          return li;
+        });
+        bulkSkipped.querySelector("ul").replaceChildren(...reasons);
+        bulkSkipped.classList.toggle("hidden", !reasons.length);
+        await load(true);
+        bulkBusy = false;
+        updateBulkButtons();
+      }
+    });
+  }
   list.addEventListener("click", async event => {
     const actionButton = event.target.closest("[data-action]");
     if (actionButton) {
       actionButton.disabled = true;
       try {
         const data = await request(`/api/preorder/${Number(actionButton.dataset.item)}/actions`, {method:"POST", body:JSON.stringify({action:actionButton.dataset.action})});
-        message.textContent = data.job ? "Снятие отправлено агенту. Ожидается подтверждение Kaspi." : "Управление отключено. Товар остаётся в Kaspi до отдельного снятия с продажи.";
+        message.textContent = actionButton.dataset.action === "restore" ? "Возврат передан агенту. Ожидается подтверждение Kaspi."
+          : data.job ? "Снятие отправлено агенту. Ожидается подтверждение Kaspi." : "Управление отключено. Товар остаётся в Kaspi до отдельного снятия с продажи.";
         await load(true);
       } catch (error) { message.textContent = error.message; }
       finally { actionButton.disabled = false; }

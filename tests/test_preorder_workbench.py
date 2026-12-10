@@ -1,4 +1,5 @@
 from decimal import Decimal
+from datetime import UTC, datetime
 from types import SimpleNamespace
 
 import httpx
@@ -7,8 +8,9 @@ from fastapi import HTTPException
 from sqlalchemy import select
 
 from backend.app.models import Product
-from backend.app.preorder_api import (PreorderAction, PreorderEdit, complete_preorder_withdrawal,
-    edit_preorder, manage_preorder, read_preorders, search_preorder_catalog)
+from backend.app.preorder_api import (BulkPreorderAction, PreorderAction, PreorderEdit, complete_preorder_withdrawal,
+    edit_preorder, enroll_preorder, manage_preorder, manage_preorders_bulk, persist_preorder_inspection,
+    read_preorders, search_preorder_catalog)
 from backend.app.product_test_models import ProductTestItem, ProductTestJob
 from backend.app.preorder_modes import preorder_item
 from backend.app.workspace_context import workspace_context
@@ -102,6 +104,89 @@ def test_withdraw_requires_cabinet_confirmation_and_new_agent(db_session, monkey
             'found': True, 'sku': product.merchant_sku, 'master_sku': product.kaspi_product_id,
             'row_available': False}})
         assert item.status == 'sale_removed' and job.status == 'succeeded'
+
+
+@pytest.mark.parametrize("restore_all", [False, True])
+def test_bulk_pause_and_restore_use_exact_offer_and_keep_pricing(db_session, restore_all):
+    from backend.app.dumping_models import KaspiXmlFeed
+    from backend.app.preorder_inventory import read_inventory
+
+    with workspace_context(1):
+        product, batch, policy, _, item = seed(db_session)
+        product.kaspi_product_id = item.kaspi_product_id = "123456789"
+        item.input_reference = "legacy-test"
+        item.status = "enrolled_fast_dumping"
+        item.added_at = datetime.now(UTC)
+        item.offers_json = {"dump_enabled": False}
+        # This offer exists only in the imported catalog. The agent must prove its exact SKU.
+        xml = f'''<kaspi_catalog><company>Test</company><merchantid>M</merchantid><offers>
+        <offer sku="{item.merchant_sku}"><model>Fertilipan</model><availabilities>
+        <availability storeId="PP1" available="yes" preOrder="8" stockCount="10"/></availabilities>
+        <price>24999</price></offer><offer sku="catalog-only"><model>Catalog</model><availabilities>
+        <availability storeId="PP1" available="yes" preOrder="7" stockCount="2"/></availabilities>
+        <price>2300</price></offer></offers></kaspi_catalog>'''
+        feed = KaspiXmlFeed(workspace_id=1, source_xml=xml, generated_xml=xml, active=True)
+        db_session.add(feed)
+        db_session.commit()
+        key = f"product:{product.id}"
+        catalog_key = "sku:catalog-only"
+
+        def bulk(action, *keys):
+            return manage_preorders_bulk(
+                BulkPreorderAction(action=action, workspace_id=1, row_keys=list(keys)), db_session)
+
+        batch.quantity_remaining = 1
+        db_session.commit()
+        assert len(bulk("pause", key)["skipped"]) == 1
+        assert product.sale_enabled and policy.enabled
+        batch.quantity_remaining = 0
+        db_session.commit()
+        response = bulk("pause", key, catalog_key)
+        assert len(response["queued"]) == 2
+        assert not bulk("pause", key)["queued"]
+        assert not bulk("restore", key)["queued"]
+        assert product.sale_enabled and policy.enabled
+
+        exact = {"found": True, "sku": item.merchant_sku, "master_sku": "123456789",
+                 "row_available": True, "preorder_days": 9, "stock_count": 4, "price_kzt": 25700}
+        catalog = {**exact, "sku": "catalog-only", "master_sku": "987654321"}
+        for entry, state in zip(response["queued"], (exact, catalog)):
+            inspect = db_session.get(ProductTestJob, entry["job_id"])
+            with pytest.raises(ValueError, match="действующий предзаказ"):
+                persist_preorder_inspection(db_session, job=inspect, result={"catalog_state": {**state, "preorder_days": 0}})
+            persist_preorder_inspection(db_session, job=inspect, result={"catalog_state": state})
+            assert not bulk("restore", entry["row_key"])["queued"]
+            withdraw = db_session.get(ProductTestJob, inspect.result_json["withdraw_job_id"])
+            assert withdraw.options_json["merchant_sku"] == state["sku"]
+            complete_preorder_withdrawal(db_session, job=withdraw, result={"after": {**state, "row_available": False}})
+
+        assert not product.sale_enabled and not policy.enabled
+        assert 'available="yes"' not in feed.source_xml
+        assert item.offers_json["bulk_pause_state"] == "removed"
+        assert item.test_price_kzt == 25700 and item.stock_count == 4 and item.preorder_days == 9
+        selectable = [row for row in read_inventory(db_session, 1)["items"] if row["can_bulk_restore"]]
+        assert {row["merchant_sku"] for row in selectable} == {item.merchant_sku, "catalog-only"}
+        if restore_all:
+            restored_jobs = bulk("restore", *(row["row_key"] for row in selectable))["queued"]
+            job_id = next(row["job_id"] for row in restored_jobs if row["row_key"] == key)
+            assert len(restored_jobs) == 2
+        else:
+            job_id = manage_preorder(item.id, PreorderAction(action="restore"), db_session)["job"]["id"]
+        inspect = db_session.get(ProductTestJob, job_id)
+        restored = {"kaspi_product_id": "123456789", "product_name": "Fertilipan",
+                    "catalog_state": {**exact, "row_available": False}}
+        with pytest.raises(ValueError, match="точный Merchant SKU"):
+            persist_preorder_inspection(db_session, job=inspect,
+                result={**restored, "catalog_state": {**exact, "sku": "other"}})
+        persist_preorder_inspection(db_session, job=inspect, result=restored)
+        job = db_session.get(ProductTestJob, inspect.result_json["create_job_id"])
+        assert job.options_json["merchant_sku"] == item.merchant_sku
+        enroll_preorder(db_session, job=job, result={"after": exact})
+        assert product.sale_enabled and policy.enabled
+        assert item.input_reference == "legacy-test" and "bulk_pause_state" not in item.offers_json
+        assert 'available="yes"' in feed.source_xml
+    with workspace_context(2), pytest.raises(HTTPException, match="Активный магазин изменился"):
+        manage_preorders_bulk(BulkPreorderAction(action="pause", workspace_id=1, row_keys=[key]), db_session)
 
 
 def test_missing_manual_preorder_never_queues_supplier_reactivation(db_session):

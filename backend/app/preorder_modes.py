@@ -41,14 +41,14 @@ def _offer_products(db, product):
             or product.kaspi_product_id == product.merchant_sku))
 
 
-def pause_pricing(db, product, item):
+def pause_pricing(db, product, item, *, detach_ozon=True):
     for member in _offer_products(db, product):
-        _pause_product_pricing(db, member, item)
+        _pause_product_pricing(db, member, item, detach_ozon=detach_ozon)
 
 
-def _pause_product_pricing(db, product, item):
+def _pause_product_pricing(db, product, item, *, detach_ozon):
     from .fast_dumping_service import cancel_active_job
-    if not (item.offers_json or {}).get("dump_enabled"):
+    if detach_ozon and not (item.offers_json or {}).get("dump_enabled"):
         detach_preorder_ozon(db, product)
     policy = db.scalar(select(FastDumpingPolicy).where(
         FastDumpingPolicy.workspace_id == product.workspace_id,
@@ -223,6 +223,8 @@ def stock_arrived(db, product_id):
         return False
     item = preorder_item(db, product)
     if item is None or (item.offers_json or {}).get("stock_mode"):
+        return False
+    if (item.offers_json or {}).get("bulk_pause_state") in {"withdrawing", "removed"}:
         return False
     stock = physical_stock_count(db, product_id=product_id)
     if stock <= 0:

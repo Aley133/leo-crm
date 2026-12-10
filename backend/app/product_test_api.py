@@ -2326,7 +2326,10 @@ def claim_product_test_job(
                         ProductTestJob.lease_until <= now,
                     ),
                 )
-                .order_by(case((ProductTestJob.options_json["manual_preorder"].as_boolean().is_(True), 0), else_=1),
+                .order_by(case(
+                    (ProductTestJob.job_type == "withdraw_preorder", 0),
+                    (ProductTestJob.options_json["manual_preorder"].as_boolean().is_(True), 1),
+                    else_=2),
                     ProductTestJob.id)
                 .limit(1)
                 .with_for_update(skip_locked=True)

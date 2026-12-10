@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LEO CRM — Предзаказ</title>
-  <link rel="stylesheet" href="/static/preorder.css?v=20261111-2">
+  <link rel="stylesheet" href="/static/preorder.css?v=20261210-1">
   <link rel="stylesheet" href="/static/dashboard.css?v=20260725-1">
   <link rel="stylesheet" href="/static/fast-dumping.css?v=20261006-3">
   <link rel="stylesheet" href="/static/product-images.css?v=20260819-2">
@@ -29,7 +29,13 @@
         <section class="fast-section preorder-inventory" aria-labelledby="preorder-list-title">
           <div class="fast-section-head"><div><h2 id="preorder-list-title">Все товары по предзаказу</h2><p id="connection-count" role="status">Загружаем список…</p></div><button id="open-connect" class="button" type="button">+ Подключить товар</button></div>
           <div id="preorder-summary" class="preorder-summary" aria-label="Статусы предзаказов"></div>
-          <div class="preorder-toolbar"><label>Поиск по списку<input id="connection-search" type="search" maxlength="200" placeholder="Название, SKU или Kaspi ID"></label><label>Показать<select id="preorder-filter"><option value="all">Все товары</option><option value="active">Активные предзаказы</option><option value="working">В работе</option><option value="attention">Требуют внимания</option><option value="stock">Физический остаток</option><option value="disabled">Отключённые / закончились</option></select></label></div>
+          <div class="preorder-bulk">
+            <button id="pause-preorders" class="button secondary" type="button" disabled>Снять все предзаказы</button>
+            <button id="restore-preorders" class="button secondary" type="button" disabled>Вернуть снятые предзаказы</button>
+          </div>
+          <p id="preorder-bulk-status" role="status"></p>
+          <details id="preorder-bulk-skipped" class="hidden"><summary>Пропущенные товары</summary><ul></ul></details>
+          <div class="preorder-toolbar"><label>Поиск по списку<input id="connection-search" type="search" maxlength="200" placeholder="Название, SKU или Kaspi ID"></label><label>Показать<select id="preorder-filter"><option value="all">Все товары</option><option value="active">Активные предзаказы</option><option value="working">В работе</option><option value="attention">Требуют внимания</option><option value="stock">Физический остаток</option><option value="disabled">Отключённые / закончились</option><option value="bulk_removed">Снятые массово</option></select></label></div>
           <div id="inventory-warning" class="fast-dialog-note hidden" role="status"></div>
           <div id="preorder-list" class="preorder-table-wrap"></div>
         </section>
@@ -79,5 +85,5 @@
     </form>
   </dialog>
   <script src="/static/workspace-context.js?v=20261113-1"></script>
-  <script src="/static/preorder.js?v=20261111-2" defer></script>
+  <script src="/static/preorder.js?v=20261210-1" defer></script>
 </body></html>

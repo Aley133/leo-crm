@@ -79,7 +79,7 @@ def read_inventory(db, workspace):
     # Project pricing controls in SQL. Test history may contain megabytes of
     # market snapshots in offers_json; none belong in the inventory table.
     flags = ("stock_mode", "dump_enabled", "rocket_enabled", "management_disabled")
-    texts = ("ozon_url", "minimum_profit_kzt")
+    texts = ("ozon_url", "minimum_profit_kzt", "bulk_pause_state")
     columns = [c for c in ProductTestItem.__table__.columns if c.name != "offers_json"]
     statement = select(*columns,
         *(ProductTestItem.offers_json[key].as_boolean().label("pricing_"+key) for key in flags),
@@ -120,12 +120,18 @@ def read_inventory(db, workspace):
         row["kaspi_product_id"] = product.kaspi_product_id if product else row.get("kaspi_product_id")
         row["image_url"] = product.image_url if product else row.get("image_url")
         row["merchant_sku"] = product.merchant_sku if product else row.get("merchant_sku")
+        pricing = policy or classic_policies.get(product_id)
+        if pricing is not None:
+            row.setdefault("city_id", pricing.city_id)
+            row.setdefault("zone_id", pricing.zone_id)
         if physical > 0:
             row["group"] = "stock"
-        elif product and not product.sale_enabled:
-            row["group"] = "disabled"
         elif row.get("pending"):
             row["group"] = "working"
+        elif row.get("offers", {}).get("bulk_pause_state") and row.get("last_error"):
+            row["group"] = "attention"
+        elif product and not product.sale_enabled:
+            row["group"] = "disabled"
         elif row.get("last_error") or (state and state.automatic_writes_paused):
             row["group"] = "attention"
             row["last_error"] = row.get("last_error") or state.pause_reason
@@ -134,6 +140,18 @@ def read_inventory(db, workspace):
         else:
             row["group"] = "active"
         row["can_connect"] = physical <= 0 and not row.get("pending", False)
+        pause = row.get("offers", {}).get("bulk_pause_state")
+        row["can_bulk_pause"] = bool(
+            physical <= 0 and row.get("merchant_sku") and pause != "removed"
+            and (pause in {"checking", "withdrawing"} or (
+                row["sale_enabled"] is not False and (_number(row.get("preorder_days")) or 0) > 0
+                and _number(row.get("stock_count")) != 0
+                and row["status"] not in {"sale_removed", "stock_trading", "ready_to_resume"}
+                and (row["confirmed"] or row["source"] in {"catalog", "classic"})
+                and not row.get("offers", {}).get("stock_mode")
+            ))
+        )
+        row["can_bulk_restore"] = physical <= 0 and pause == "removed" and row["sale_enabled"] is not True
         if (state and state.own_price_kzt is not None and row["group"] == "active"
                 and _time(state.last_scanned_at) >= _time(row.get("observed_at"))):
             row["test_price_kzt"] = state.own_price_kzt
