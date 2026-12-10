@@ -186,7 +186,8 @@
     const restoring = mode.value === "restore";
     const changes = candidates.filter(row => selected.has(row.sku)).flatMap(row => row.stores);
     const entries = new Map(changes.map(entry => [storeKey(entry.sku, entry.storeId), entry]));
-    const copy = parseCatalog(new XMLSerializer().serializeToString(catalog.doc));
+    const serializer = new XMLSerializer();
+    const copy = parseCatalog(serializer.serializeToString(catalog.doc));
     const original = [];
     for (const [key, entry] of entries) {
       const node = copy.entries.get(key).node;
@@ -198,7 +199,13 @@
       setAttribute(node, "stockCount", restoring ? saved.stockCount : "0");
       setAttribute(node, "available", restoring ? saved.available : "no");
     }
-    const xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + new XMLSerializer().serializeToString(copy.doc);
+    const body = serializer.serializeToString(copy.doc).replace(/^\s*<\?xml\s[^?]*\?>\s*/, "");
+    const xml = '<?xml version="1.0" encoding="UTF-8"?>\n' + body;
+    const validated = new DOMParser().parseFromString(xml, "application/xml");
+    if (validated.documentElement?.localName !== "kaspi_catalog" || validated.getElementsByTagName("parsererror").length) {
+      status.textContent = "Экспорт остановлен. Не удалось сформировать корректный XML.";
+      return;
+    }
     const operation = restoring ? "restored" : "paused";
     const base = fileInput.files[0].name.replace(/\.xml$/i, "");
     save(xml, `${base}_preorders_${operation}.xml`, "application/xml;charset=utf-8");
