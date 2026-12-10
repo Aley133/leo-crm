@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>LEO CRM — Предзаказ</title>
-  <link rel="stylesheet" href="/static/preorder.css?v=20261111-2">
+  <link rel="stylesheet" href="/static/preorder.css?v=20261210-2">
   <link rel="stylesheet" href="/static/dashboard.css?v=20260725-1">
   <link rel="stylesheet" href="/static/fast-dumping.css?v=20261006-3">
   <link rel="stylesheet" href="/static/product-images.css?v=20260819-2">
@@ -26,6 +26,36 @@
       <p id="message" role="status"></p>
       <section id="auth-panel" class="panel hidden"><h2>Подключение к LEO CRM</h2><form id="token-form"><input id="token" type="password" placeholder="SERVICE_API_TOKEN" required><button class="button">Подключить</button></form></section>
       <section id="preorder-page" class="hidden">
+        <section id="preorder-xml" class="fast-section" aria-labelledby="preorder-xml-title">
+          <h2 id="preorder-xml-title">Предзаказы в XML Kaspi</h2>
+          <p>Выбери позиции из прайс-листа и скачай готовый XML. В Kaspi XML подключается по ссылке через «Автоматическую загрузку».</p>
+          <div class="preorder-toolbar">
+            <label>Прайс-лист Kaspi<input id="preorder-xml-file" type="file" accept=".xml,application/xml,text/xml"></label>
+            <label>Действие<select id="preorder-xml-mode"><option value="pause">Снять предзаказы</option><option value="restore">Вернуть предзаказы</option></select></label>
+          </div>
+          <div id="preorder-xml-backup-panel" class="preorder-toolbar" hidden>
+            <label>Данные для возврата<input id="preorder-xml-backup" type="file" accept=".json,application/json">
+              <small>Загрузи свежий XML с этими товарами и файл возврата, сохранённый при снятии.</small>
+            </label>
+          </div>
+          <p id="preorder-xml-status" role="status">Загрузи XML, выгруженный из кабинета Kaspi.</p>
+          <div id="preorder-xml-selection" hidden>
+            <div class="preorder-toolbar"><label>Поиск по названию или SKU<input id="preorder-xml-search" type="search" autocomplete="off"></label></div>
+            <div class="preorder-xml-actions">
+              <button id="preorder-xml-all" class="button secondary" type="button">Выбрать все</button>
+              <button id="preorder-xml-clear" class="button secondary" type="button">Снять выбор</button>
+              <button id="preorder-xml-download" class="button" type="button">Скачать готовый XML</button>
+              <button id="preorder-xml-save-backup" class="button secondary" type="button" hidden>Скачать данные для возврата</button>
+            </div>
+            <div class="preorder-table-wrap">
+              <table class="preorder-table preorder-xml-table">
+                <thead><tr><th scope="col">Выбрать</th><th scope="col">Товар</th><th scope="col">Склады и сроки</th></tr></thead>
+                <tbody id="preorder-xml-rows"></tbody>
+              </table>
+            </div>
+            <button id="preorder-xml-more" class="button secondary" type="button" hidden>Показать ещё</button>
+          </div>
+        </section>
         <section class="fast-section preorder-inventory" aria-labelledby="preorder-list-title">
           <div class="fast-section-head"><div><h2 id="preorder-list-title">Все товары по предзаказу</h2><p id="connection-count" role="status">Загружаем список…</p></div><button id="open-connect" class="button" type="button">+ Подключить товар</button></div>
           <div id="preorder-summary" class="preorder-summary" aria-label="Статусы предзаказов"></div>
@@ -80,4 +110,5 @@
   </dialog>
   <script src="/static/workspace-context.js?v=20261113-1"></script>
   <script src="/static/preorder.js?v=20261111-2" defer></script>
+  <script src="/static/preorder-xml.js?v=20261210-3" defer></script>
 </body></html>
