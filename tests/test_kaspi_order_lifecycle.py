@@ -64,6 +64,29 @@ def test_actual_courier_transmission_is_shipping() -> None:
     assert _normalized(deliveryCostForSeller=57, courierTransmissionDate=_ms(actual)) == "shipping"
 
 
+def test_nested_courier_transmission_leaves_packaging_before_delivery_is_charged() -> None:
+    zone = ZoneInfo("Asia/Almaty")
+    now = datetime(2026, 12, 17, 16, tzinfo=zone)
+    actual = _ms(datetime(2026, 12, 16, 18, 30, tzinfo=zone))
+    attrs = _attrs(assembled=True, kaspiDelivery={"courierTransmissionDate": actual})
+
+    canonical = canonicalize_kaspi_order_payload({"id": "order-1", "attributes": attrs}, now=now)
+
+    assert normalize_kaspi_order(canonical).status == "shipping"
+    assert canonical["attributes"]["leoClassificationSource"] == "courier_transmission_date"
+    assert classify_kaspi_order({**attrs, "status": "CANCELLED"}, now=now) == "cancelled"
+
+
+def test_nested_planning_date_is_not_a_courier_handoff() -> None:
+    zone = ZoneInfo("Asia/Almaty")
+    now = datetime(2026, 12, 17, 16, tzinfo=zone)
+    delivery = {"courierTransmissionPlanningDate": _ms(datetime(2026, 12, 16, 10, tzinfo=zone))}
+
+    for invalid_date in (None, False, 0, "garbage", _ms(now) + 60_000):
+        attrs = _attrs(kaspiDelivery={**delivery, "courierTransmissionDate": invalid_date})
+        assert classify_kaspi_order(attrs, now=now) == "assembly"
+
+
 def test_terminal_statuses_are_authoritative() -> None:
     assert classify_kaspi_order(_attrs(status="CANCELLED", preOrder=True)) == "cancelled"
     assert classify_kaspi_order(_attrs(status="COMPLETED", preOrder=True)) == "delivered"

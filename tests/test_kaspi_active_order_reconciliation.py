@@ -13,6 +13,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from backend.app import kaspi_active_order_reconciliation, kaspi_raw_receiver_jobs
+from backend.app.cancelled_returns import HANDOFF, add_event
 from backend.app.db import Base
 from backend.app.models import (
     MarketplaceAccount,
@@ -149,6 +150,51 @@ def test_old_nonterminal_order_is_reconciled_outside_creation_window(monkeypatch
             )
             assert repaired is not None and repaired.status == "delivered"
             assert terminal is not None and terminal.status == "delivered"
+    finally:
+        Base.metadata.drop_all(engine)
+        engine.dispose()
+
+
+def test_confirmed_handoff_in_packaging_is_repaired_without_skipping_the_cursor(monkeypatch) -> None:
+    factory, engine = _factory()
+    try:
+        with factory.begin() as session:
+            account = MarketplaceAccount(provider="kaspi", external_account_id="priority-handoff",
+                display_name="BARWORK", timezone="Asia/Almaty")
+            session.add(account)
+            session.flush()
+            account_id = account.id
+            regular, next_regular, waiting = [
+                _order(account, code=code, status="assembly", days_ago=2)
+                for code in ("1020000050", "1020000051", "1020000052")
+            ]
+            session.add_all((regular, next_regular, waiting))
+            session.flush()
+            regular_id = regular.id
+            code = waiting.external_code
+            transmitted = datetime.now(UTC) - timedelta(days=1)
+            add_event(waiting, HANDOFF, transmitted)
+
+        transport = ExactCodeTransport({code: {"id": f"external-{code}", "attributes": {
+            "code": code, "status": "ACCEPTED_BY_MERCHANT", "state": "KASPI_DELIVERY",
+            "totalPrice": "5000", "deliveryCostForSeller": 0,
+            "kaspiDelivery": {"courierTransmissionDate": int(transmitted.timestamp() * 1000)},
+        }}})
+        connection = SimpleNamespace(account_id=account_id, timezone="Asia/Almaty",
+            transport=lambda **_options: transport)
+        monkeypatch.setattr(kaspi_active_order_reconciliation, "SessionLocal", factory)
+        monkeypatch.setattr(kaspi_raw_receiver_jobs, "SessionLocal", factory)
+
+        result = asyncio.run(kaspi_active_order_reconciliation.reconcile_active_orders(connection, batch_size=2))
+
+        assert result.checked == 2 and result.updated == 1
+        assert set(transport.calls) == {"1020000050", code}
+        with factory() as session:
+            repaired = session.scalar(select(MarketplaceOrder).where(MarketplaceOrder.external_code == code))
+            checkpoint = session.scalar(select(MarketplaceImportCheckpoint).where(
+                MarketplaceImportCheckpoint.stream_name == "active_order_reconciliation"))
+            assert repaired.status == "shipping"
+            assert checkpoint.cursor == str(regular_id)
     finally:
         Base.metadata.drop_all(engine)
         engine.dispose()

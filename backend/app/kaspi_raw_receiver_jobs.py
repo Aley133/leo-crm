@@ -13,6 +13,7 @@ from .db import SessionLocal
 from .inventory_service import allocate_order_line_fifo
 from .kaspi_http_transport import KaspiHttpSettings
 from .kaspi_integration import ensure_kaspi_marketplace_account
+from .kaspi_order_board import courier_transmission_at
 from .kaspi_order_payload import (
     canonicalize_kaspi_order_payload,
     canonicalize_kaspi_product_id,
@@ -334,7 +335,7 @@ def _persist_orders(
                     continue
                 needs_delivery_history = (
                     _delivery_cost(source_payload) > 0
-                    and not source_attributes.get("courierTransmissionDate")
+                    and courier_transmission_at(source_attributes, observed_at=observed_at) is None
                     and not source_attributes.get("courierTransmissionPlanningDate")
                 )
                 history = (
