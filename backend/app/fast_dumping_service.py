@@ -745,6 +745,8 @@ def schedule_due_scans(
         FastDumpingState.inventory_on_hand > 0,
         Product.sale_enabled.is_(True),
     )
+    retry_legacy_pause = and_(missing_own_offer_with_stock,
+        FastDumpingState.pause_reason.startswith("Наша строка продавца не найдена."))
     candidates = db.execute(
         select(FastDumpingState, FastDumpingPolicy)
         .join(
@@ -759,7 +761,7 @@ def schedule_due_scans(
             FastDumpingPolicy.enabled.is_(True),
             or_(Product.sale_enabled.is_(True), Product.sale_state_overridden.is_(False)),
             FastDumpingState.active_job_id.is_(None),
-            or_(FastDumpingState.automatic_writes_paused.is_(False), missing_own_offer_with_stock),
+            or_(FastDumpingState.automatic_writes_paused.is_(False), retry_legacy_pause),
             or_(
                 FastDumpingState.next_scan_at.is_(None),
                 FastDumpingState.next_scan_at <= checked_at,
@@ -838,14 +840,14 @@ def claim_job(
     now = utcnow()
     is_scan = FastDumpingJob.status == "queued_scan"
     due = or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= now)
-    offer_in_flight = select(FastDumpingJob.id).join(
+    leased_offers = select(FastDumpingJob.id).join(
         FastDumpingState, FastDumpingState.active_job_id == FastDumpingJob.id
     ).where(
         FastDumpingJob.workspace_id == workspace_id,
         FastDumpingState.workspace_id == workspace_id,
         FastDumpingJob.status.in_(("leased_apply", "leased_verify")),
-    ).correlate(None).exists()
-    offer_due = and_(FastDumpingJob.status.in_(("queued_apply", "queued_verify")), ~offer_in_flight)
+    ).correlate(None)
+    offer_due = FastDumpingJob.status.in_(("queued_apply", "queued_verify"))
     if queue_lane == "scan":
         # Bound the handoff buffer so a fast reader cannot create hundreds of
         # decisions that expire while the single Merchant writer catches up.
@@ -859,10 +861,14 @@ def claim_job(
         # Let the scan worker drain overdue jobs if the offer worker stalls.
         # Deferred writes do not fill the buffer before they can be claimed.
         fallback_before = now - timedelta(seconds=OFFER_BACKLOG_GRACE_SECONDS)
-        overdue_offer = and_(offer_due, FastDumpingJob.updated_at <= fallback_before,
+        overdue_offer = and_(offer_due, ~leased_offers.exists(), FastDumpingJob.updated_at <= fallback_before,
             or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= fallback_before))
         eligible = or_(is_scan, overdue_offer) if len(pending_applies) < 3 else overdue_offer
     else:
+        fallback_in_flight = leased_offers.where(
+            FastDumpingJob.write_json["claimed_by_scan_worker"].as_boolean().is_(True)
+        ).exists()
+        offer_due = and_(offer_due, ~fallback_in_flight)
         eligible = offer_due if queue_lane == "offer" else or_(is_scan, offer_due)
     with _AUTO_QUEUE_LOCK:
         scan_streak = _AUTO_SCAN_STREAK.get(workspace_id, 0)
@@ -932,6 +938,9 @@ def claim_job(
             job.write_json = {}
             job.state_version = None
             job.scan_attempts = 0
+
+    if queue_lane == "scan" and job.status != "queued_scan":
+        job.write_json = {**(job.write_json or {}), "claimed_by_scan_worker": True}
 
     with _AUTO_QUEUE_LOCK:
         if queue_lane == "offer":
