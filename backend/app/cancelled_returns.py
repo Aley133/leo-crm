@@ -12,6 +12,7 @@ from sqlalchemy import String, cast, exists, select
 from sqlalchemy.orm import Session, selectinload
 
 from .db import SessionLocal
+from .kaspi_order_board import courier_transmission_at
 from .models import MarketplaceOrder, MarketplaceOrderEvent, MarketplaceRawPayload, OutboxEvent
 
 HANDOFF = "courier_handoff_confirmed"
@@ -36,18 +37,9 @@ def handoff_time(payload: dict, observed_at: datetime) -> datetime | None:
     attrs = payload.get("attributes", payload)
     if not isinstance(attrs, dict):
         return None
-    delivery = attrs.get("kaspiDelivery")
-    nested_date = delivery.get("courierTransmissionDate") if isinstance(delivery, dict) else None
-    for value in (nested_date, attrs.get("courierTransmissionDate")):
-        if value is None or isinstance(value, bool):
-            continue
-        try:
-            milliseconds = float(value)
-            transmitted = datetime.fromtimestamp(milliseconds / 1000, UTC)
-        except (ValueError, TypeError, OverflowError, OSError):
-            continue
-        if milliseconds > 0 and transmitted <= utc(observed_at):
-            return transmitted
+    transmitted = courier_transmission_at(attrs, observed_at=observed_at)
+    if transmitted is not None:
+        return transmitted
     # Canonical payloads preserve the original marketplaceStatus. Synthesized
     # SHIPPING must not be treated as proof of physical courier handoff.
     status = str(attrs.get("marketplaceStatus", attrs.get("status", ""))).upper()

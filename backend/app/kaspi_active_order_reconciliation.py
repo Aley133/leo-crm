@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import select
 
+from .cancelled_returns import HANDOFF, event_exists
 from .db import SessionLocal
 from .kaspi_raw_receiver_jobs import ORDER_PERSIST_BATCH_SIZE, _persist_orders_in_batches
 from .models import MarketplaceImportCheckpoint, MarketplaceOrder
@@ -24,6 +25,7 @@ RECONCILIATION_CHECKPOINT_STREAM = "active_order_reconciliation"
 class ActiveOrderReference:
     order_id: int
     external_code: str
+    priority_handoff: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -74,31 +76,50 @@ def _load_active_order_references(
             MarketplaceOrder.external_code.is_not(None),
             MarketplaceOrder.external_code != "",
         )
+        # Give already observed handoffs room in the first persistence batch
+        # while keeping at least one slot for the regular reconciliation cursor.
+        priority_limit = min(limit - 1, ORDER_PERSIST_BATCH_SIZE - 1)
+        priority = session.execute(
+            select(MarketplaceOrder.id, MarketplaceOrder.external_code)
+            .where(*conditions,
+                   MarketplaceOrder.status.in_(("accepted", "preorder", "assembly", "handover")),
+                   event_exists(HANDOFF))
+            .order_by(MarketplaceOrder.id.desc())
+            .limit(priority_limit)
+        ).all() if priority_limit > 0 else []
+        regular_limit = limit - len(priority)
+        if priority:
+            conditions += (MarketplaceOrder.id.not_in([order_id for order_id, _ in priority]),)
         rows = list(
             session.execute(
                 select(MarketplaceOrder.id, MarketplaceOrder.external_code)
                 .where(*conditions, MarketplaceOrder.id > cursor)
                 .order_by(MarketplaceOrder.id)
-                .limit(limit)
+                .limit(regular_limit)
             ).all()
         )
-        if len(rows) < limit and cursor > 0:
+        if len(rows) < regular_limit and cursor > 0:
             rows.extend(
                 session.execute(
                     select(MarketplaceOrder.id, MarketplaceOrder.external_code)
                     .where(*conditions, MarketplaceOrder.id <= cursor)
                     .order_by(MarketplaceOrder.id)
-                    .limit(limit - len(rows))
+                    .limit(regular_limit - len(rows))
                 ).all()
             )
 
-    references = tuple(
+    priority_references = tuple(
+        ActiveOrderReference(int(order_id), str(external_code).strip(), priority_handoff=True)
+        for order_id, external_code in priority
+        if str(external_code or "").strip()
+    )
+    regular_references = tuple(
         ActiveOrderReference(order_id=int(order_id), external_code=str(external_code).strip())
         for order_id, external_code in rows
         if str(external_code or "").strip()
     )
-    next_cursor = str(references[-1].order_id) if references else None
-    return references, next_cursor
+    next_cursor = str(regular_references[-1].order_id) if regular_references else None
+    return priority_references + regular_references, next_cursor
 
 
 def _save_reconciliation_cursor(
@@ -232,9 +253,14 @@ async def _persist_reconciliation_chunk(
             timezone_name=connection.timezone,
             marketplace_account_id=connection.account_id,
         )
-    await asyncio.to_thread(
-        _save_reconciliation_cursor,
-        marketplace_account_id=connection.account_id,
-        cursor=str(references[-1].order_id),
+    next_cursor = next(
+        (str(reference.order_id) for reference in reversed(references) if not reference.priority_handoff),
+        None,
     )
+    if next_cursor is not None:
+        await asyncio.to_thread(
+            _save_reconciliation_cursor,
+            marketplace_account_id=connection.account_id,
+            cursor=next_cursor,
+        )
     return imported, updated

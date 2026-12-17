@@ -58,6 +58,24 @@ def _local_now(timezone_name: str, now: datetime | None) -> datetime:
     return now.astimezone(zone)
 
 
+def courier_transmission_at(attributes: dict[str, Any], *, observed_at: datetime) -> datetime | None:
+    delivery = attributes.get("kaspiDelivery")
+    nested_date = delivery.get("courierTransmissionDate") if isinstance(delivery, dict) else None
+    if observed_at.tzinfo is None:
+        observed_at = observed_at.replace(tzinfo=timezone.utc)
+    for value in (nested_date, attributes.get("courierTransmissionDate")):
+        if value is None or isinstance(value, bool):
+            continue
+        try:
+            milliseconds = float(value)
+            transmitted = datetime.fromtimestamp(milliseconds / 1000, tz=timezone.utc)
+        except (ValueError, TypeError, OverflowError, OSError):
+            continue
+        if milliseconds > 0 and transmitted <= observed_at:
+            return transmitted
+    return None
+
+
 def _parse_iso(value: Any, timezone_name: str) -> datetime | None:
     if not value:
         return None
@@ -106,14 +124,14 @@ def classify_kaspi_order_details(
     if status in {"RETURNED", "KASPI_DELIVERY_RETURN_REQUESTED"}:
         return KaspiOrderClassification("returned", order_type, "kaspi_status")
 
-    if _datetime_ms(attributes.get("courierTransmissionDate"), timezone_name):
+    local_now = _local_now(timezone_name, now)
+    if courier_transmission_at(attributes, observed_at=local_now) is not None:
         return KaspiOrderClassification(
             "shipping",
             order_type,
             "courier_transmission_date",
         )
 
-    local_now = _local_now(timezone_name, now)
     planned = _datetime_ms(
         attributes.get("courierTransmissionPlanningDate"),
         timezone_name,
