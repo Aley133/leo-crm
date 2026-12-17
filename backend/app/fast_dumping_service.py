@@ -40,10 +40,12 @@ ACTIVE_JOB_STATUSES = {
     "queued_verify",
     "leased_verify",
 }
-QUEUED_JOB_STATUSES = ("queued_apply", "queued_verify", "queued_scan")
 SCAN_LEASE_SECONDS = 180
 APPLY_LEASE_SECONDS = 300
 VERIFY_LEASE_SECONDS = 180
+OFFER_BACKLOG_GRACE_SECONDS = 120
+OFFER_BACKLOG_MARKET_MAX_AGE_SECONDS = 300
+OWN_OFFER_FIRST_RETRY_SECONDS = 60
 MAX_SCAN_ATTEMPTS = 3
 MAX_MARKET_OFFERS = 200
 MIN_SCAN_INTERVAL_SECONDS = 300
@@ -738,6 +740,11 @@ def schedule_due_scans(
         if recover_inventory_transitions
         else 0
     )
+    missing_own_offer_with_stock = and_(
+        FastDumpingState.status == "own_offer_missing",
+        FastDumpingState.inventory_on_hand > 0,
+        Product.sale_enabled.is_(True),
+    )
     candidates = db.execute(
         select(FastDumpingState, FastDumpingPolicy)
         .join(
@@ -752,13 +759,14 @@ def schedule_due_scans(
             FastDumpingPolicy.enabled.is_(True),
             or_(Product.sale_enabled.is_(True), Product.sale_state_overridden.is_(False)),
             FastDumpingState.active_job_id.is_(None),
-            FastDumpingState.automatic_writes_paused.is_(False),
+            or_(FastDumpingState.automatic_writes_paused.is_(False), missing_own_offer_with_stock),
             or_(
                 FastDumpingState.next_scan_at.is_(None),
                 FastDumpingState.next_scan_at <= checked_at,
             ),
         )
-        .order_by(case((FastDumpingState.last_scanned_at.is_(None), 0), else_=1),
+        .order_by(case((missing_own_offer_with_stock, 0), else_=1),
+                  case((FastDumpingState.last_scanned_at.is_(None), 0), else_=1),
                   case((FastDumpingPolicy.pricing_mode == "automation", 0), else_=1),
                   FastDumpingState.next_scan_at, FastDumpingState.id)
         .limit(max(1, min(100, int(limit))))
@@ -769,12 +777,20 @@ def schedule_due_scans(
     # remote database round trips otherwise grow linearly with each due batch.
     pending = []
     for state, policy in candidates:
+        reason = "scheduled"
+        if state.automatic_writes_paused:
+            # This historical pause only means that a previous read missed our
+            # offer. The new scan still has to confirm it before any write.
+            state.automatic_writes_paused = False
+            state.pause_reason = None
+        if state.status == "own_offer_missing":
+            reason = "retry_missing_own_offer"
         job = FastDumpingJob(
             workspace_id=workspace_id,
             policy_id=policy.id,
             product_id=policy.product_id,
             status="queued_scan",
-            reason="scheduled",
+            reason=reason,
         )
         db.add(job)
         pending.append((state, job))
@@ -820,6 +836,16 @@ def claim_job(
     if maintain_queue:
         maintain_workspace_queue(db, workspace_id=workspace_id)
     now = utcnow()
+    is_scan = FastDumpingJob.status == "queued_scan"
+    due = or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= now)
+    offer_in_flight = select(FastDumpingJob.id).join(
+        FastDumpingState, FastDumpingState.active_job_id == FastDumpingJob.id
+    ).where(
+        FastDumpingJob.workspace_id == workspace_id,
+        FastDumpingState.workspace_id == workspace_id,
+        FastDumpingJob.status.in_(("leased_apply", "leased_verify")),
+    ).correlate(None).exists()
+    offer_due = and_(FastDumpingJob.status.in_(("queued_apply", "queued_verify")), ~offer_in_flight)
     if queue_lane == "scan":
         # Bound the handoff buffer so a fast reader cannot create hundreds of
         # decisions that expire while the single Merchant writer catches up.
@@ -827,21 +853,25 @@ def claim_job(
             .join(FastDumpingState, FastDumpingState.active_job_id == FastDumpingJob.id)
             .where(FastDumpingJob.workspace_id == workspace_id,
                    FastDumpingState.workspace_id == workspace_id,
-                   FastDumpingJob.status.in_(("queued_apply", "leased_apply")))
+                   or_(FastDumpingJob.status == "leased_apply",
+                       and_(FastDumpingJob.status == "queued_apply", due)))
             .limit(3)).all()
-        if len(pending_applies) >= 3:
-            return None
-    queue_statuses = (("queued_scan",) if queue_lane == "scan" else
-                      ("queued_apply", "queued_verify") if queue_lane == "offer" else
-                      QUEUED_JOB_STATUSES)
+        # Let the scan worker drain overdue jobs if the offer worker stalls.
+        # Deferred writes do not fill the buffer before they can be claimed.
+        fallback_before = now - timedelta(seconds=OFFER_BACKLOG_GRACE_SECONDS)
+        overdue_offer = and_(offer_due, FastDumpingJob.updated_at <= fallback_before,
+            or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= fallback_before))
+        eligible = or_(is_scan, overdue_offer) if len(pending_applies) < 3 else overdue_offer
+    else:
+        eligible = offer_due if queue_lane == "offer" else or_(is_scan, offer_due)
     with _AUTO_QUEUE_LOCK:
         scan_streak = _AUTO_SCAN_STREAK.get(workspace_id, 0)
         prefer_auto = scan_streak % 5 != 4
         prefer_scan = _NON_SCAN_STREAK.get(workspace_id, 0) >= 3
         prefer_verify = queue_lane == "offer" and _OFFER_APPLY_STREAK.get(workspace_id, 0) >= 2
-    is_scan = FastDumpingJob.status == "queued_scan"
     interactive_scan = and_(is_scan, FastDumpingJob.reason.in_(
-        ("policy_saved", "automation_mode_changed", "manual", "manual_resume", "preorder_monitoring_enabled", "product_test_auto_enroll")
+        ("policy_saved", "automation_mode_changed", "manual", "manual_resume",
+         "preorder_monitoring_enabled", "product_test_auto_enroll", "retry_missing_own_offer")
     ))
     aged_scan = and_(is_scan, FastDumpingJob.created_at <= now - timedelta(minutes=15),
                      scan_streak % 2 == 1)
@@ -850,6 +880,8 @@ def claim_job(
     # every other card. Normal traffic retains the 4:1 rocket/ordinary share;
     # overdue scans get every other scan slot until the old backlog clears.
     priority = case(
+        (and_(queue_lane == "scan", FastDumpingJob.status == "queued_verify"), -5),
+        (and_(queue_lane == "scan", FastDumpingJob.status == "queued_apply"), -4),
         (FastDumpingJob.reason.startswith("inventory_priority:"), -3),
         (interactive_scan, -2),
         (and_(is_scan, prefer_scan), -1),
@@ -868,11 +900,8 @@ def claim_job(
             FastDumpingJob.workspace_id == workspace_id,
             FastDumpingPolicy.workspace_id == workspace_id,
             FastDumpingState.workspace_id == workspace_id,
-            FastDumpingJob.status.in_(queue_statuses),
-            or_(
-                FastDumpingJob.not_before_at.is_(None),
-                FastDumpingJob.not_before_at <= now,
-            ),
+            eligible,
+            due,
         )
         .order_by(priority,
                   case((aged_scan, 0), else_=1),
@@ -890,6 +919,19 @@ def claim_job(
         job.status = "cancelled"
         job.completed_at = utcnow()
         return None
+
+    if queue_lane == "scan" and job.status == "queued_apply":
+        last_scanned = _aware(state.last_scanned_at)
+        oldest_market = now - timedelta(seconds=OFFER_BACKLOG_MARKET_MAX_AGE_SECONDS)
+        if last_scanned is None or last_scanned < oldest_market:
+            # Do not send prices calculated before the writer stalled. Use the
+            # same active job to obtain a fresh market before deciding again.
+            job.status = "queued_scan"
+            job.market_json = {}
+            job.decision_json = {}
+            job.write_json = {}
+            job.state_version = None
+            job.scan_attempts = 0
 
     with _AUTO_QUEUE_LOCK:
         if queue_lane == "offer":
@@ -1186,6 +1228,7 @@ def complete_scan(
         )
         return {"status": state.status, "queued_apply": False}
     if state.own_price_kzt is None:
+        first_miss = state.decision_status != "own_offer_missing"
         state.target_price_kzt = None
         state.decision_status = "own_offer_missing"
         _finish_without_write(
@@ -1193,15 +1236,11 @@ def complete_scan(
             job=job,
             policy=policy,
             status="own_offer_missing",
-            reason="Наша строка продавца не найдена; realtime-запись заблокирована.",
+            reason="Наше предложение пока не видно на Kaspi. Цена сохранена, назначен повторный скан.",
             now=now,
         )
-        state.automatic_writes_paused = True
-        state.pause_reason = (
-            "Наша строка продавца не найдена. Проверьте Merchant UID, карточку "
-            "и наличие товара в кабинете Kaspi, затем возобновите вручную."
-        )
-        state.next_scan_at = None
+        if first_miss:
+            state.next_scan_at = now + timedelta(seconds=OWN_OFFER_FIRST_RETRY_SECONDS)
         return {"status": state.status, "queued_apply": False}
 
     decision = _decide_policy_price(db=db, policy=policy, state=state, source=source,
