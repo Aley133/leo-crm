@@ -40,6 +40,7 @@ ACTIVE_JOB_STATUSES = {
     "queued_verify",
     "leased_verify",
 }
+QUEUED_JOB_STATUSES = ("queued_apply", "queued_verify", "queued_scan")
 SCAN_LEASE_SECONDS = 180
 APPLY_LEASE_SECONDS = 300
 VERIFY_LEASE_SECONDS = 180
@@ -840,36 +841,32 @@ def claim_job(
     now = utcnow()
     is_scan = FastDumpingJob.status == "queued_scan"
     due = or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= now)
-    leased_offers = select(FastDumpingJob.id).join(
-        FastDumpingState, FastDumpingState.active_job_id == FastDumpingJob.id
-    ).where(
-        FastDumpingJob.workspace_id == workspace_id,
-        FastDumpingState.workspace_id == workspace_id,
-        FastDumpingJob.status.in_(("leased_apply", "leased_verify")),
-    ).correlate(None)
-    offer_due = FastDumpingJob.status.in_(("queued_apply", "queued_verify"))
+    scan_only = False
     if queue_lane == "scan":
         # Bound the handoff buffer so a fast reader cannot create hundreds of
         # decisions that expire while the single Merchant writer catches up.
-        pending_applies = db.scalars(select(FastDumpingJob.id)
+        pending_applies = db.execute(select(FastDumpingJob.updated_at, FastDumpingJob.not_before_at)
             .join(FastDumpingState, FastDumpingState.active_job_id == FastDumpingJob.id)
             .where(FastDumpingJob.workspace_id == workspace_id,
                    FastDumpingState.workspace_id == workspace_id,
                    or_(FastDumpingJob.status == "leased_apply",
                        and_(FastDumpingJob.status == "queued_apply", due)))
+            .order_by(FastDumpingJob.updated_at)
             .limit(3)).all()
-        # Let the scan worker drain overdue jobs if the offer worker stalls.
-        # Deferred writes do not fill the buffer before they can be claimed.
-        fallback_before = now - timedelta(seconds=OFFER_BACKLOG_GRACE_SECONDS)
-        overdue_offer = and_(offer_due, ~leased_offers.exists(), FastDumpingJob.updated_at <= fallback_before,
-            or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= fallback_before))
-        eligible = or_(is_scan, overdue_offer) if len(pending_applies) < 3 else overdue_offer
-    else:
-        fallback_in_flight = leased_offers.where(
-            FastDumpingJob.write_json["claimed_by_scan_worker"].as_boolean().is_(True)
-        ).exists()
-        offer_due = and_(offer_due, ~fallback_in_flight)
-        eligible = offer_due if queue_lane == "offer" else or_(is_scan, offer_due)
+        if len(pending_applies) >= 3:
+            stalled_before = now - timedelta(seconds=OFFER_BACKLOG_GRACE_SECONDS)
+            scan_only = any(
+                _aware(updated_at) <= stalled_before
+                and (not_before_at is None or _aware(not_before_at) <= stalled_before)
+                for updated_at, not_before_at in pending_applies
+            )
+            if not scan_only:
+                return None
+        # Cabinet authentication and writes stay with the offer worker even
+        # if it is stuck. The scan worker can still observe the public market.
+    queue_statuses = (("queued_scan",) if queue_lane == "scan" else
+                      ("queued_apply", "queued_verify") if queue_lane == "offer" else
+                      QUEUED_JOB_STATUSES)
     with _AUTO_QUEUE_LOCK:
         scan_streak = _AUTO_SCAN_STREAK.get(workspace_id, 0)
         prefer_auto = scan_streak % 5 != 4
@@ -886,8 +883,6 @@ def claim_job(
     # every other card. Normal traffic retains the 4:1 rocket/ordinary share;
     # overdue scans get every other scan slot until the old backlog clears.
     priority = case(
-        (and_(queue_lane == "scan", FastDumpingJob.status == "queued_verify"), -5),
-        (and_(queue_lane == "scan", FastDumpingJob.status == "queued_apply"), -4),
         (FastDumpingJob.reason.startswith("inventory_priority:"), -3),
         (interactive_scan, -2),
         (and_(is_scan, prefer_scan), -1),
@@ -906,7 +901,7 @@ def claim_job(
             FastDumpingJob.workspace_id == workspace_id,
             FastDumpingPolicy.workspace_id == workspace_id,
             FastDumpingState.workspace_id == workspace_id,
-            eligible,
+            FastDumpingJob.status.in_(queue_statuses),
             due,
         )
         .order_by(priority,
@@ -926,10 +921,10 @@ def claim_job(
         job.completed_at = utcnow()
         return None
 
-    if queue_lane == "scan" and job.status == "queued_apply":
+    if job.status == "queued_apply":
         last_scanned = _aware(state.last_scanned_at)
         oldest_market = now - timedelta(seconds=OFFER_BACKLOG_MARKET_MAX_AGE_SECONDS)
-        if last_scanned is None or last_scanned < oldest_market:
+        if last_scanned is not None and last_scanned < oldest_market:
             # Do not send prices calculated before the writer stalled. Use the
             # same active job to obtain a fresh market before deciding again.
             job.status = "queued_scan"
@@ -939,8 +934,8 @@ def claim_job(
             job.state_version = None
             job.scan_attempts = 0
 
-    if queue_lane == "scan" and job.status != "queued_scan":
-        job.write_json = {**(job.write_json or {}), "claimed_by_scan_worker": True}
+    if scan_only:
+        job.write_json = {**(job.write_json or {}), "scan_only_offer_backlog": True}
 
     with _AUTO_QUEUE_LOCK:
         if queue_lane == "offer":
@@ -1059,6 +1054,24 @@ def _finish_without_write(
     state.status = status
     state.status_reason = reason
     state.next_scan_at = _next_scan(policy, now=now)
+
+
+def defer_backlogged_scan_write(
+    db: Session, *, workspace_id: int, job_id: int, result: dict[str, Any]
+) -> dict[str, Any]:
+    if not result.get("queued_apply"):
+        return result
+    job = workspace_row(db, FastDumpingJob, job_id, workspace_id)
+    if job is None or not (job.write_json or {}).get("scan_only_offer_backlog"):
+        return result
+    state = _lock_state(db, workspace_id=workspace_id, product_id=job.product_id)
+    policy = workspace_row(db, FastDumpingPolicy, job.policy_id, workspace_id)
+    if state is None or policy is None:
+        raise ValueError("Fast dumping product state is inconsistent")
+    _finish_without_write(state=state, job=job, policy=policy, status="cooldown",
+        reason="Рынок проверен. Запись цены отложена: агент ещё обрабатывает очередь кабинета Kaspi.",
+        now=utcnow())
+    return {**result, "status": state.status, "queued_apply": False}
 
 
 def complete_scan(
