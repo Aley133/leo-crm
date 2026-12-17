@@ -33,6 +33,7 @@ from backend.app.fast_dumping_service import (
     prune_fast_dumping_history,
     queue_scan,
     recover_expired_leases,
+    schedule_due_scans,
     serialize_claimed_job,
 )
 from backend.app.product_test_models import ProductTestItem  # register tables before fixture
@@ -655,11 +656,11 @@ def test_delivery_filter_never_raises_price_above_the_protected_premium() -> Non
     assert selected is None
 
 
-def _seed_fast_product(db_session, *, workspace_id: int = 1, quantity: int = 4):
+def _seed_fast_product(db_session, *, workspace_id: int = 1, quantity: int = 4, suffix: str = ""):
     with workspace_context(workspace_id):
         product = Product(
-            kaspi_product_id=f"fast-product-{workspace_id}",
-            merchant_sku=f"fast-product-{workspace_id}_merchant-sku",
+            kaspi_product_id=f"fast-product-{workspace_id}{suffix}",
+            merchant_sku=f"fast-product-{workspace_id}{suffix}_merchant-sku",
             name=f"Fast product {workspace_id}",
             brand="LEO",
             status="active",
@@ -1149,7 +1150,7 @@ def test_expired_verification_lease_schedules_fresh_scan_without_latch(db_sessio
     assert retry_at == checked_at + timedelta(seconds=600)
 
 
-def test_missing_own_offer_pauses_repeated_fast_scans(db_session) -> None:
+def test_missing_own_offer_retries_then_reprices_once_visible(db_session) -> None:
     _product, _batch, policy, state = _seed_fast_product(db_session)
     with workspace_context(1):
         job, _ = queue_scan(
@@ -1180,9 +1181,89 @@ def test_missing_own_offer_pauses_repeated_fast_scans(db_session) -> None:
 
     db_session.refresh(state)
     assert result["status"] == "own_offer_missing"
-    assert state.automatic_writes_paused is True
-    assert state.next_scan_at is None
-    assert "Merchant UID" in state.pause_reason
+    assert result["queued_apply"] is False
+    assert state.automatic_writes_paused is False
+    assert state.next_scan_at - state.last_scanned_at == timedelta(seconds=60)
+    with workspace_context(1):
+        assert schedule_due_scans(db_session, workspace_id=1,
+            now=state.next_scan_at.replace(tzinfo=UTC) - timedelta(seconds=1)) == 0
+        assert schedule_due_scans(db_session, workspace_id=1,
+            now=state.next_scan_at.replace(tzinfo=UTC)) == 1
+        db_session.commit()
+    retry = _claim(db_session, 1)
+    assert retry.reason == "retry_missing_own_offer"
+    with workspace_context(1):
+        result = complete_scan(db_session, workspace_id=1, job_id=retry.id,
+            agent_id="fast-agent", lease_token=retry.lease_token, succeeded=True,
+            market_payload=_market(own="20000", competitor="19800"))
+        db_session.commit()
+    assert result["queued_apply"] is True
+    assert state.own_price_kzt == Decimal("20000")
+
+
+@pytest.mark.parametrize("manually_removed", [False, True])
+def test_legacy_missing_own_offer_pause_can_only_retry_existing_sales(db_session, manually_removed):
+    product, _, _, state = _seed_fast_product(db_session)
+    with workspace_context(1):
+        state.status = "own_offer_missing"
+        state.automatic_writes_paused = True
+        state.pause_reason = "Наша строка продавца не найдена."
+        state.inventory_on_hand = 4
+        state.next_scan_at = None
+        product.sale_enabled = not manually_removed
+        product.sale_state_overridden = manually_removed
+        db_session.commit()
+        assert schedule_due_scans(db_session, workspace_id=1) == int(not manually_removed)
+        db_session.commit()
+        assert state.automatic_writes_paused is manually_removed
+        if not manually_removed:
+            job = db_session.get(FastDumpingJob, state.active_job_id)
+            assert job.status == "queued_scan"
+            assert job.reason == "retry_missing_own_offer"
+
+
+@pytest.mark.parametrize("future_writes", [False, True])
+def test_scan_lane_unblocks_saturated_offer_queue(db_session, future_writes):
+    now = datetime.now(UTC)
+    jobs = []
+    for index in range(5):
+        _, _, policy, state = _seed_fast_product(db_session, suffix=f"-{index}")
+        with workspace_context(1):
+            job, _ = queue_scan(db_session, policy=policy, workspace_id=1, reason="test")
+            if index < 3:
+                job.status = "queued_apply"
+                job.market_json = {"own_price_kzt": "20000"}
+                job.decision_json = {"target_price_kzt": "19800"}
+            elif index == 3:
+                job.status = "queued_verify"
+            if index < 4:
+                job.updated_at = now - timedelta(minutes=10)
+                job.not_before_at = now + timedelta(hours=1) if future_writes else None
+                state.last_scanned_at = now - timedelta(minutes=10)
+            jobs.append(job)
+            db_session.commit()
+
+    with workspace_context(1):
+        claimed = claim_job(db_session, workspace_id=1, agent_id="scanner",
+            queue_lane="scan", maintain_queue=False)
+        db_session.commit()
+        if future_writes:
+            assert claimed.id == jobs[4].id
+            assert claimed.status == "leased_scan"
+            return
+
+        assert claimed.id == jobs[3].id
+        assert claimed.status == "leased_verify"
+        assert claim_job(db_session, workspace_id=1, agent_id="writer",
+            queue_lane="offer", maintain_queue=False) is None
+        claimed.status = "applied"
+        db_session.commit()
+        rescan = claim_job(db_session, workspace_id=1, agent_id="scanner",
+            queue_lane="scan", maintain_queue=False)
+        assert rescan.id == jobs[0].id
+        assert rescan.status == "leased_scan"
+        assert rescan.market_json == {}
+        assert rescan.decision_json == {}
 
 
 def test_floor_limited_product_is_exposed_for_inline_threshold_edit(db_session) -> None:

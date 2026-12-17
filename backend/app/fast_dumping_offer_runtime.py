@@ -190,7 +190,8 @@ def _complete_scan_v2(
     source = resolve_cost_source(db, product_id=product.id, inventory_first=True)
     from .preorder_modes import preorder_item, monitored_preorder_source
     manual_item = preorder_item(db, product)
-    if succeeded and state.market_context_ok and manual_item is not None and state.own_price_kzt is None:
+    if (state.market_context_ok and manual_item is not None and state.own_price_kzt is None
+            and not (manual_item.offers_json or {}).get("stock_mode")):
         # Absence can be a manual cabinet removal. Never recreate an offer
         # from a supplier snapshot; only an explicit preorder command may do it.
         svc._finish_without_write(state=state, job=job, policy=policy, status="own_offer_missing",

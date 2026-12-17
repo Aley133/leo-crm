@@ -251,5 +251,8 @@ def stock_arrived(db, product_id):
         policy.enabled = True
         state = ensure_state(db, policy=policy, workspace_id=product.workspace_id)
         state.source_kind = "supplier"  # Forces the established priority stock transition.
+        if state.status == "own_offer_missing":
+            state.automatic_writes_paused = False
+            state.pause_reason = None
         state.next_scan_at = utcnow()
     return True
