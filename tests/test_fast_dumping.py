@@ -1223,7 +1223,9 @@ def test_legacy_missing_own_offer_pause_can_only_retry_existing_sales(db_session
 
 
 @pytest.mark.parametrize("future_writes", [False, True])
-def test_scan_lane_unblocks_saturated_offer_queue(db_session, future_writes):
+def test_scan_lane_keeps_reading_without_adding_to_a_stalled_offer_queue(db_session, future_writes):
+    from backend.app.fast_dumping_agent_api import FastScanComplete, scan_complete
+
     now = datetime.now(UTC)
     jobs = []
     for index in range(5):
@@ -1247,20 +1249,35 @@ def test_scan_lane_unblocks_saturated_offer_queue(db_session, future_writes):
         claimed = claim_job(db_session, workspace_id=1, agent_id="scanner",
             queue_lane="scan", maintain_queue=False)
         db_session.commit()
+        assert claimed.id == jobs[4].id
+        assert claimed.status == "leased_scan"
+        assert jobs[3].status == "queued_verify"
         if future_writes:
-            assert claimed.id == jobs[4].id
-            assert claimed.status == "leased_scan"
+            assert not claimed.write_json.get("scan_only_offer_backlog")
             return
 
-        assert claimed.id == jobs[3].id
-        assert claimed.status == "leased_verify"
-        assert claim_job(db_session, workspace_id=1, agent_id="writer",
-            queue_lane="offer", maintain_queue=False) is None
-        claimed.status = "applied"
+        assert claimed.write_json["scan_only_offer_backlog"] is True
+        result = scan_complete(claimed.id, FastScanComplete(agent_id="scanner", workspace_id=1,
+            lease_token=claimed.lease_token, status="succeeded",
+            market=_market(own="20000", competitor="19800")), db_session)
+        assert result["status"] == "cooldown"
+        assert result["queued_apply"] is False
+        assert result["decision"]["target_price_kzt"] == "19790.00"
+        assert all(job.status == "queued_apply" for job in jobs[:3])
+
+
+def test_offer_worker_rescans_before_writing_a_stale_price(db_session):
+    _, _, policy, state = _seed_fast_product(db_session)
+    with workspace_context(1):
+        job, _ = queue_scan(db_session, policy=policy, workspace_id=1, reason="test")
+        job.status = "queued_apply"
+        job.market_json = {"own_price_kzt": "20000"}
+        job.decision_json = {"target_price_kzt": "19790"}
+        state.last_scanned_at = datetime.now(UTC) - timedelta(minutes=10)
         db_session.commit()
         rescan = claim_job(db_session, workspace_id=1, agent_id="scanner",
-            queue_lane="scan", maintain_queue=False)
-        assert rescan.id == jobs[0].id
+            queue_lane="offer", maintain_queue=False)
+        assert rescan.id == job.id
         assert rescan.status == "leased_scan"
         assert rescan.market_json == {}
         assert rescan.decision_json == {}

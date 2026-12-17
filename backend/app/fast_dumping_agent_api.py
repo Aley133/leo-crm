@@ -18,6 +18,7 @@ from .fast_dumping_service import (
     complete_apply,
     complete_scan,
     complete_verification,
+    defer_backlogged_scan_write,
     prepare_apply,
     serialize_claimed_job,
 )
@@ -547,6 +548,8 @@ def scan_complete(
                 error_code=payload.error_code,
                 error_message=payload.error_message,
             )
+            result = defer_backlogged_scan_write(db, workspace_id=payload.workspace_id,
+                job_id=job_id, result=result)
             db.commit()
             trace.outcome = str(result.get("status") or "completed")[:64]
             return result
