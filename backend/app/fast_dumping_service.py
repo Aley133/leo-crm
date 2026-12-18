@@ -11,11 +11,13 @@ from uuid import uuid4
 from sqlalchemy import and_, case, delete, or_, select, update
 from sqlalchemy.orm import Session
 
+from .commerce.profit_calculator import calculate_line_economics
 from .dumping_service import (
     calculate_safe_floor,
     physical_stock_count,
     resolve_cost_source,
 )
+from .fast_dumping_diagnostics import record_claim_timing
 from .fast_dumping_models import (
     FastDumpingJob,
     FastDumpingPolicy,
@@ -947,6 +949,13 @@ def claim_job(
             0 if job.status == "queued_scan" else _NON_SCAN_STREAK.get(workspace_id, 0) + 1
         )
 
+    updated = _aware(job.updated_at) or _aware(job.created_at) or now
+    due_at = max(updated, _aware(job.not_before_at) or updated)
+    last_scan = _aware(state.last_scanned_at)
+    record_claim_timing(
+        queue_wait_seconds=(now - due_at).total_seconds(),
+        snapshot_age_seconds=None if last_scan is None else (now - last_scan).total_seconds(),
+    )
     job.agent_id = _text(agent_id, limit=255)
     job.lease_token = uuid4().hex
     job.not_before_at = None
@@ -1054,6 +1063,37 @@ def _finish_without_write(
     state.status = status
     state.status_reason = reason
     state.next_scan_at = _next_scan(policy, now=now)
+
+
+def block_unprofitable_write(
+    *,
+    state: FastDumpingState,
+    job: FastDumpingJob,
+    policy: FastDumpingPolicy,
+    target_price: Decimal | None,
+    unit_cost: Decimal,
+    now: datetime,
+) -> dict[str, Any] | None:
+    # The Merchant client sends integer tenge, including for inventory-only updates.
+    effective_price = Decimal(int(target_price)) if target_price is not None else Decimal(0)
+    minimum = Decimal(policy.minimum_profit_kzt)
+    profit = calculate_line_economics(
+        unit_sale_price=effective_price,
+        quantity=1,
+        procurement_unit_cost=unit_cost,
+    ).net_profit
+    if effective_price > 0 and profit >= minimum:
+        return None
+    status = "minimum_profit_blocked"
+    reason = (
+        f"Запись {effective_price:f} ₸ остановлена: расчётная прибыль "
+        f"{profit:.2f} ₸ ниже минимума {minimum:.2f} ₸."
+        if effective_price > 0 else "Запись остановлена: итоговая цена отсутствует."
+    )
+    _finish_without_write(state=state, job=job, policy=policy, status=status, reason=reason, now=now)
+    job.error_code = state.last_error_code = state.decision_status = status
+    job.error_message = state.last_error_message = reason
+    return {"ready": False, "status": status, "reason": reason}
 
 
 def defer_backlogged_scan_write(
@@ -1494,6 +1534,17 @@ def prepare_apply(
         state.next_scan_at = now
         return {"ready": False, "stale": True, "reason": stale_reason}
 
+    blocked = block_unprofitable_write(
+        state=state,
+        job=job,
+        policy=policy,
+        target_price=decision.target_price_kzt,
+        unit_cost=source.unit_cost_kzt,
+        now=now,
+    )
+    if blocked is not None:
+        return blocked
+
     state.status = "applying"
     state.status_reason = "Операция передана Fast Agent; ожидается подтверждение нашей цены."
     state.inventory_on_hand = stock_count
@@ -1766,6 +1817,7 @@ def _decide_policy_price(*, db, policy, state, source, **kwargs):
     decision = decide_automated_price(
         own_price_kzt=kwargs["own_price_kzt"], safe_floor_kzt=kwargs["safe_floor_kzt"],
         market_offers=kwargs["market_offers"], unit_cost_kzt=source.unit_cost_kzt,
+        page_visible_price_kzt=kwargs.get("page_visible_price_kzt"),
         config=policy.automation_config, offers_complete=(getattr(state, "automation_json", None) or {}).get("offers_complete", False),
         target_position=experiment["target_position"], owned_cycle=owned_cycle,
         observed_at=_aware(state.last_scanned_at),

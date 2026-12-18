@@ -37,6 +37,7 @@ from .fixed_procurement_source_api import router as fixed_procurement_source_rou
 from .fast_dumping_agent_api import router as fast_dumping_agent_router
 from .fast_dumping_api import router as fast_dumping_router
 from .fast_dumping_maintenance import maintenance_loop as fast_queue_loop, STATUS as FAST_QUEUE_STATUS
+from .fast_dumping_watchdog import agent_watchdog_loop
 from .full_automation_api import router as full_automation_router
 from .preorder_api import router as preorder_router
 from .inventory_api import router as inventory_router
@@ -241,6 +242,7 @@ async def start_background_services() -> None:
     app.state.kaspi_poll_stop_event = stop_event
     app.state.cancelled_returns_task = asyncio.create_task(returns_loop(stop_event))
     app.state.fast_queue_task = asyncio.create_task(fast_queue_loop(stop_event))
+    app.state.fast_watchdog_task = asyncio.create_task(agent_watchdog_loop(stop_event))
     app.state.kaspi_poll_task = asyncio.create_task(polling_loop(stop_event))
     app.state.kaspi_enrichment_task = asyncio.create_task(enrichment_polling_loop(stop_event))
     app.state.kaspi_maintenance_task = asyncio.create_task(maintenance_polling_loop(stop_event))
@@ -270,6 +272,7 @@ async def stop_background_services() -> None:
     tasks = [
         getattr(app.state, "cancelled_returns_task", None),
         getattr(app.state, "fast_queue_task", None),
+        getattr(app.state, "fast_watchdog_task", None),
         getattr(app.state, "kaspi_poll_task", None),
         getattr(app.state, "kaspi_enrichment_task", None),
         getattr(app.state, "kaspi_maintenance_task", None),

@@ -27,6 +27,8 @@ class FastTrace:
     queries: int = 0
     sql_seconds: float = 0
     client_ms: float | None = None
+    queue_wait_seconds: float | None = None
+    snapshot_age_seconds: float | None = None
     agent_version: str | None = None
     concurrency: int | None = None
     slowest_sql: dict | None = None
@@ -34,6 +36,15 @@ class FastTrace:
 
 
 _TRACE: ContextVar[FastTrace | None] = ContextVar("fast_api_trace", default=None)
+
+
+def record_claim_timing(*, queue_wait_seconds: float, snapshot_age_seconds: float | None) -> None:
+    trace = _TRACE.get()
+    if trace is not None:
+        trace.queue_wait_seconds = round(max(0, queue_wait_seconds), 3)
+        trace.snapshot_age_seconds = (
+            None if snapshot_age_seconds is None else round(max(0, snapshot_age_seconds), 3)
+        )
 
 
 @event.listens_for(Engine, "before_cursor_execute")
@@ -85,6 +96,8 @@ def trace_fast_operation(stage: str, workspace_id: int, *, job_id=None, lane="al
             "outcome": "error" if failed else trace.outcome,
             "elapsed_ms": round((perf_counter() - started) * 1000, 1),
             "client_ms": trace.client_ms,
+            "queue_wait_seconds": trace.queue_wait_seconds,
+            "snapshot_age_seconds": trace.snapshot_age_seconds,
             "agent_version": trace.agent_version, "concurrency": trace.concurrency,
             "slowest_sql": ({**trace.slowest_sql, "ms": round(trace.slowest_sql["ms"], 1)} if trace.slowest_sql else None),
             "sql_ms": round(trace.sql_seconds * 1000, 1), "queries": trace.queries,

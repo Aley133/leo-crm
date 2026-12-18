@@ -474,6 +474,18 @@ def _prepare_apply_v2(
         preorder = 0
         desired_stock = 0
 
+    if desired_stock > 0:
+        blocked = svc.block_unprofitable_write(
+            state=state,
+            job=job,
+            policy=policy,
+            target_price=svc._decimal(decision.get("target_price_kzt"), field="target_price_kzt"),
+            unit_cost=source.unit_cost_kzt,
+            now=svc.utcnow(),
+        )
+        if blocked is not None:
+            return blocked
+
     state.status = "applying"
     state.status_reason = (
         "Fast Agent сверяет текущее Merchant offer-state перед единственной realtime mutation."

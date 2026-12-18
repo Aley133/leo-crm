@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+import os
 from threading import Lock
 from time import monotonic
 from typing import Literal
@@ -119,7 +120,11 @@ def _now() -> datetime:
     return datetime.now(UTC)
 
 
-def _touch_agent(payload: FastAgentIdentity, *, status: str = "online") -> dict:
+def _touch_agent(
+    payload: FastAgentIdentity, *, status: str = "online", role: Literal["heartbeat", "worker", "photo"] = "heartbeat"
+) -> dict:
+    checked_at = _now()
+    key = (payload.workspace_id, payload.agent_id)
     record = {
         "agent_id": payload.agent_id,
         "workspace_id": payload.workspace_id,
@@ -129,10 +134,21 @@ def _touch_agent(payload: FastAgentIdentity, *, status: str = "online") -> dict:
         "concurrency": payload.concurrency,
         "merchant_uid": payload.merchant_uid,
         "status": status,
-        "last_seen_at": _now(),
+        "last_seen_at": checked_at,
+        "role": role,
+        "claim_lane": payload.queue_lane if role == "worker" else None,
+        "last_claim_at": checked_at if role == "worker" else None,
+        "first_seen_at": checked_at,
     }
     with _HEARTBEATS_LOCK:
-        _HEARTBEATS[(payload.workspace_id, payload.agent_id)] = record
+        previous = _HEARTBEATS.get(key)
+        if (previous and previous["role"] == record["role"]
+                and checked_at - previous["last_seen_at"] <= 2 * _ONLINE_FOR):
+            record["first_seen_at"] = previous["first_seen_at"]
+        if role == "photo" and previous is not None:
+            record["claim_lane"] = previous.get("claim_lane")
+            record["last_claim_at"] = previous.get("last_claim_at")
+        _HEARTBEATS[key] = record
         if len(_HEARTBEATS) > _MAX_HEARTBEATS:
             oldest = sorted(
                 _HEARTBEATS,
@@ -159,7 +175,49 @@ def _status_payload(workspace_id: int) -> dict:
         "online": any(item["online"] for item in agents),
         "agents": agents,
         "checked_at": checked_at,
+        "stalled_lanes": stalled_agent_workers(checked_at=checked_at, threshold=claim_stall_threshold()).get(workspace_id, ()),
     }
+
+
+def claim_stall_threshold() -> timedelta:
+    raw = os.getenv("FAST_AGENT_CLAIM_STALL_MINUTES", "5")
+    try:
+        minutes = max(5, min(60, int(raw)))
+    except ValueError:
+        minutes = 5
+    return timedelta(minutes=minutes)
+
+
+def stalled_agent_workers(*, checked_at: datetime, threshold: timedelta) -> dict[int, tuple[str, ...]]:
+    """Find live heartbeat streams whose work lanes stopped checking in."""
+    with _HEARTBEATS_LOCK:
+        records = list(_HEARTBEATS.values())
+    latest_heartbeats: dict[int, dict] = {}
+    last_claims: dict[tuple[int, str], datetime] = {}
+    for record in records:
+        workspace_id = record["workspace_id"]
+        last_seen = record["last_seen_at"]
+        claim_at = record.get("last_claim_at")
+        if claim_at is not None:
+            key = (workspace_id, record["claim_lane"])
+            last_claims[key] = max(claim_at, last_claims.get(key, claim_at))
+        if (record["role"] == "heartbeat" and record["status"] == "online"
+                and checked_at - last_seen <= _ONLINE_FOR):
+            previous = latest_heartbeats.get(workspace_id)
+            if previous is None or last_seen > previous["last_seen_at"]:
+                latest_heartbeats[workspace_id] = record
+
+    stalled = {}
+    for workspace_id, record in latest_heartbeats.items():
+        lanes = ("scan", "offer") if record["concurrency"] > 1 else ("all",)
+        first_seen = record["first_seen_at"]
+        missing = tuple(
+            lane for lane in lanes
+            if checked_at - max(first_seen, last_claims.get((workspace_id, lane), first_seen)) >= threshold
+        )
+        if missing:
+            stalled[workspace_id] = missing
+    return stalled
 
 
 def _conflict(exc: ValueError) -> HTTPException:
@@ -391,7 +449,6 @@ def claim(
                 )
             except ValueError as exc:
                 raise _conflict(exc) from exc
-            _touch_agent(payload)
             try:
                 with workspace_context(payload.workspace_id):
                     job = claim_job(
@@ -411,6 +468,7 @@ def claim(
                         )
                     )
                     db.commit()
+                    _touch_agent(payload, role="worker")
                     trace.job_id = None if job is None else job.id
                     trace.outcome = "empty" if job is None else job.status
             except ValueError as exc:
@@ -444,7 +502,7 @@ def claim_photo(
             workspace_id=payload.workspace_id,
             merchant_uid=payload.merchant_uid,
         )
-        _touch_agent(payload)
+        _touch_agent(payload, role="photo")
         with workspace_context(payload.workspace_id):
             job = _claim_photo_job(
                 db,
@@ -591,7 +649,7 @@ def prepare_job_apply(
                             reason="Обновите Fast Agent до 1.2.11 для защиты предзаказа от восстановления снятой продажи.")
                         state.next_scan_at = datetime.now(UTC) + timedelta(minutes=5)
             db.commit()
-            trace.outcome = "ready" if result.get("ready") else "skipped"
+            trace.outcome = "ready" if result.get("ready") else str(result.get("status") or "skipped")
             return result
     except ValueError as exc:
         db.rollback()
