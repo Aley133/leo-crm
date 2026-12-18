@@ -651,3 +651,21 @@ def test_removed_pages_redirect_to_fast_settings():
         response = view()
         assert response.status_code == 307
         assert response.headers["location"] == "/crm/fast-dumping"
+
+
+def test_automation_excludes_offers_below_verified_buyer_context():
+    from backend.app.full_automation_pricing import decide_automated_price
+
+    decision = decide_automated_price(
+        own_price_kzt=9000,
+        safe_floor_kzt=7000,
+        unit_cost_kzt=4000,
+        offers_complete=True,
+        page_visible_price_kzt=9000,
+        market_offers=[
+            {"is_own": True, "price_kzt": 9000, "delivery_days": 1},
+            {"price_kzt": 9400, "delivery_days": 1},
+            {"price_kzt": 8100, "delivery_days": 1, "used_for_dumping": False},
+        ],
+    )
+    assert decision.target_price_kzt == 9399

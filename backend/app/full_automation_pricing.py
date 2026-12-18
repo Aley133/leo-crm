@@ -19,6 +19,7 @@ def decide_automated_price(
     safe_floor_kzt,
     market_offers,
     unit_cost_kzt,
+    page_visible_price_kzt=None,
     config=None,
     offers_complete=False,
     target_position=3,
@@ -50,6 +51,13 @@ def decide_automated_price(
             "floor_limited",
             "Максимальная цена ниже безопасного порога; нужно изменить ограничения цены.",
         )
+    headline = _optional_money(page_visible_price_kzt)
+    if headline is not None:
+        market_offers = [
+            row for row in market_offers
+            if row.get("is_own") or (_optional_money(row.get("price_kzt")) or Decimal(0)) >= headline
+        ]
+
     rivals = sorted(
         (
             r

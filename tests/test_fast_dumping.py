@@ -1858,3 +1858,69 @@ def test_fast_completion_never_reads_or_updates_legacy_xml(db_session, immediate
             event.remove(db_session.bind, "before_cursor_execute", reject_xml)
         assert job.status == "applied"
         assert feed.generated_xml == "legacy-generated"
+
+
+@pytest.mark.parametrize(
+    ("boundary", "cost"),
+    [("1000", "700"), ("3000", "2350"), ("5000", "3800"), ("10000", "6550")],
+)
+@pytest.mark.parametrize("offset", [-1, 0])
+def test_prepare_apply_enforces_profit_on_both_sides_of_tariff(
+    db_session, boundary, cost, offset
+):
+    from backend.app.commerce.profit_calculator import calculate_line_economics
+
+    _, batch, policy, state = _seed_fast_product(db_session)
+    price = Decimal(boundary) + offset
+    previous_price = price - 1
+    cost = Decimal(cost)
+    lower_band_profit = calculate_line_economics(
+        unit_sale_price=Decimal(boundary) - 2,
+        quantity=1,
+        procurement_unit_cost=cost,
+    ).net_profit
+    with workspace_context(1):
+        batch.unit_cost = cost
+        policy.minimum_profit_kzt = lower_band_profit
+        policy.undercut_step_kzt = 1
+        job, _ = queue_scan(db_session, policy=policy, workspace_id=1, reason="test")
+        db_session.commit()
+    leased = _claim(db_session, 1)
+    with workspace_context(1):
+        result = complete_scan(
+            db_session, workspace_id=1, job_id=job.id, agent_id="fast-agent",
+            lease_token=leased.lease_token, succeeded=True,
+            market_payload=_market(own=str(previous_price), competitor=str(price + 1)),
+        )
+        assert result["queued_apply"]
+        assert Decimal(job.decision_json["target_price_kzt"]) == price
+        db_session.commit()
+    leased = _claim(db_session, 1)
+    with workspace_context(1):
+        assert state.safe_floor_kzt <= price
+        result = prepare_apply(
+            db_session, workspace_id=1, job_id=job.id, agent_id="fast-agent",
+            lease_token=leased.lease_token,
+        )
+        assert result["ready"] == (offset == -1)
+        if offset == 0:
+            assert result["status"] == "minimum_profit_blocked"
+            assert state.last_error_code == job.error_code == "minimum_profit_blocked"
+            assert state.active_job_id is None
+            assert state.next_scan_at is not None
+
+
+def test_profit_guard_checks_rounded_payload_and_keeps_equality(db_session):
+    from backend.app.fast_dumping_service import block_unprofitable_write
+
+    _, _, policy, state = _seed_fast_product(db_session)
+    with workspace_context(1):
+        job, _ = queue_scan(db_session, policy=policy, workspace_id=1, reason="test")
+        assert block_unprofitable_write(
+            state=state, job=job, policy=policy, target_price=Decimal("10656.99"),
+            unit_cost=Decimal("6550.60"), now=datetime.now(UTC),
+        ) is None
+        assert block_unprofitable_write(
+            state=state, job=job, policy=policy, target_price=Decimal("10655.99"),
+            unit_cost=Decimal("6550.60"), now=datetime.now(UTC),
+        )["status"] == "minimum_profit_blocked"

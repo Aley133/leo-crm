@@ -21,6 +21,7 @@ def _supplier_decision(*, state: Any, policy: Any, source: Any) -> dict[str, Any
         owned_cycle = dict((state.automation_json or {}).get("owned_cycle") or {})
         decision = decide_automated_price(own_price_kzt=state.own_price_kzt, safe_floor_kzt=floor,
             market_offers=state.offers_json or [], unit_cost_kzt=source.unit_cost_kzt,
+            page_visible_price_kzt=getattr(state, "page_visible_price_kzt", None),
             config=policy.automation_config, offers_complete=(state.automation_json or {}).get("offers_complete", False),
             target_position=(state.automation_json or {}).get("target_position", 3),
             observed_at=getattr(state, "last_scanned_at", None), owned_cycle=owned_cycle)

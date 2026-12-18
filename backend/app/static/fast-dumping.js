@@ -33,7 +33,7 @@ let pageLoad = null;
 const removingProducts = new Set();
 const cardMarkup = new WeakMap();
 
-const attentionStatuses = new Set(["price_anomaly","market_context_mismatch","own_offer_missing","out_of_stock","apply_timeout","apply_unconfirmed","verification_retry","error","apply_failed","merchant_write_failed","automation_market_incomplete","automation_market_stale"]);
+const attentionStatuses = new Set(["minimum_profit_blocked","price_anomaly","market_context_mismatch","own_offer_missing","out_of_stock","apply_timeout","apply_unconfirmed","verification_retry","error","apply_failed","merchant_write_failed","automation_market_incomplete","automation_market_stale"]);
 const workingStatuses = new Set(["queued","scanning","queued_apply","preparing_apply","applying","verifying"]);
 const escapeHtml = (value) => String(value ?? "").replace(/[&<>'"]/g, (char) => ({"&":"&amp;","<":"&lt;",">":"&gt;","'":"&#39;",'"':"&quot;"}[char]));
 const money = (value) => value == null || value === "" ? "—" : `${Number(value).toLocaleString("ru-RU", {maximumFractionDigits:2})} ₸`;
@@ -84,7 +84,7 @@ const statusView = (row) => {
     owned_group_reset:"Возврат цикла", owned_group_band:"Цикл магазинов",
     owned_peer_guard:"Маржа сохранена", owned_cycle_sync:"Синхронизация магазинов",
     cooldown:"Интервал цены",
-    price_anomaly:"Аномалия цены", market_context_mismatch:"Контекст не совпал",
+    minimum_profit_blocked:"Ниже минимальной прибыли", price_anomaly:"Аномалия цены", market_context_mismatch:"Контекст не совпал",
     own_offer_missing:"Наша строка не найдена", out_of_stock:"Нет FIFO-остатка",
     apply_timeout:"Не подтверждено", apply_unconfirmed:"Защитная пауза", verification_retry:"Перепроверка", error:"Ошибка",
     paused:"Отключена", stale:"Решение устарело", apply_failed:"Ошибка записи",
@@ -232,16 +232,22 @@ const renderAgent = (payload) => {
   const badge = document.querySelector("#fast-agent-status");
   const agent = payload.agents?.[0];
   const online = Boolean(payload.online && agent?.online);
-  cardEl.classList.toggle("ready", online);
-  cardEl.classList.toggle("missing", !online);
-  badge.className = `fast-pill ${online ? "success" : "warning"}`;
-  badge.textContent = online ? "Онлайн" : "Офлайн";
+  const stalled = payload.stalled_lanes || [];
+  const healthy = online && !stalled.length;
+  cardEl.classList.toggle("ready", healthy);
+  cardEl.classList.toggle("missing", !healthy);
+  badge.className = `fast-pill ${healthy ? "success" : "warning"}`;
+  badge.textContent = stalled.length ? "Поток не отвечает" : online ? "Онлайн" : "Офлайн";
   if (!agent) {
     title.textContent = "Fast Agent ещё не подключался";
     meta.textContent = "Скачайте отдельный агент; при первом запуске укажите workspace, Merchant UID, Store ID и данные Merchant Cabinet.";
     return;
   }
   title.textContent = online ? `Подключён: ${agent.hostname || agent.agent_id}` : `Нет связи: ${agent.hostname || agent.agent_id}`;
+  if (stalled.length) {
+    const labels = {scan:"сканирование", offer:"кабинет Kaspi", all:"общая очередь"};
+    title.textContent = `Нет claim: ${stalled.map(lane => labels[lane] || lane).join(", ")}`;
+  }
   meta.textContent = `версия ${agent.version || "—"} · потоков ${agent.concurrency || 1} · workspace ${agent.workspace_id} · Merchant ${agent.merchant_uid || "—"} · heartbeat ${dateTime(agent.last_seen_at)}`;
 };
 

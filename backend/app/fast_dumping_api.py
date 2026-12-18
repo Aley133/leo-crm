@@ -55,6 +55,7 @@ router = APIRouter(
 )
 
 ATTENTION_STATUSES = {
+    "minimum_profit_blocked",
     "price_anomaly",
     "market_context_mismatch",
     "own_offer_missing",
