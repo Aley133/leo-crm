@@ -168,3 +168,22 @@ def test_agent_is_told_when_its_scan_slot_opens(db_session, monkeypatch):
     monkeypatch.setattr(agent_api, "_HEARTBEATS", {})
     payload = agent_api.FastAgentIdentity(agent_id="agent", merchant_uid="merchant", queue_lane="scan")
     assert agent_api.claim(payload, db_session) == {"job": None, "retry_after_seconds": 6, "throttled": True}
+
+
+def test_due_priority_a_takes_next_free_queue_slot_before_older_background_scan(db_session):
+    with workspace_context(1):
+        now = NOW
+        for i in range(23):
+            _, policy, _ = _product(db_session, f"queued-{i}")
+            service.queue_scan(db_session, policy=policy, workspace_id=1, reason="scheduled")
+        _, _, cold = _product(db_session, "older-c")
+        cold.scan_priority = "C"
+        cold.next_scan_at = now - timedelta(minutes=25)
+        _, _, hot = _product(db_session, "due-a")
+        hot.scan_priority = "A"
+        hot.next_scan_at = now - timedelta(minutes=1)
+        db_session.commit()
+        assert service.schedule_due_scans(db_session, workspace_id=1, now=now,
+                                         priority_active=True, recover_inventory_transitions=False) == 1
+        assert hot.active_job_id is not None
+        assert cold.active_job_id is None
