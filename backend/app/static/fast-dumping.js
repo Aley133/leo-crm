@@ -110,13 +110,20 @@ const offersTable = (offers) => {
 
 const diagnosticView = (payload) => `${offersTable(payload.offers || [])}${payload.diagnostic ? `<h4>Последнее задание и ответ Kaspi</h4><pre class="fast-job-diagnostic">${escapeHtml(JSON.stringify(payload.diagnostic, null, 2))}</pre>` : ""}`;
 
+const scanPriorityBadge = (row) => {
+  const tier = row.state?.scan_priority;
+  const label = {A:"Ходовые товары", B:"Повышенный приоритет", C:"Фоновая проверка"}[tier];
+  if (!row.policy.enabled || !["A", "B", "C"].includes(tier)) return "";
+  return `<span class="fast-priority fast-priority-${tier.toLowerCase()}" title="${label}" aria-label="Приоритет ${tier}. ${label}">${tier}</span>`;
+};
+
 const renderFloor = (force = false) => {
   const limited = rows.filter(isFloor);
   if (!floorSection.classList.contains("is-open")) return;
   if (!force && (floorList.matches(":hover") || floorList.contains(document.activeElement))) return;
   document.querySelector("#floor-count").textContent = limited.length;
   floorList.innerHTML = limited.map((row) => `<article class="floor-item" data-product-id="${row.product_id}">
-    <div><h3>${escapeHtml(row.name)}</h3><small>SKU ${escapeHtml(row.merchant_sku || "—")} · ${escapeHtml(row.state?.status_reason || "Конкурент ниже безопасного floor")}</small></div>
+    <div>${scanPriorityBadge(row)}<h3>${escapeHtml(row.name)}</h3><small>SKU ${escapeHtml(row.merchant_sku || "—")} · ${escapeHtml(row.state?.status_reason || "Конкурент ниже безопасного floor")}</small></div>
     <div class="floor-value"><span>Наша цена</span><strong>${money(row.state?.own_price_kzt)}</strong></div>
     <div class="floor-value"><span>Конкурент</span><strong>${money(row.state?.competitor_price_kzt)}</strong></div>
     <div class="floor-value"><span>Текущий floor</span><strong>${money(row.current_safe_floor_kzt ?? row.state?.safe_floor_kzt)}</strong></div>
@@ -131,7 +138,7 @@ const renderAttention = (force = false) => {
   const needingAttention = rows.filter((row) => attentionStatuses.has(statusOf(row)));
   document.querySelector("#attention-count").textContent = needingAttention.length;
   attentionList.innerHTML = needingAttention.map((row) => `<article class="attention-item" data-product-id="${row.product_id}">
-    <div><span class="fast-status ${statusView(row).kind}">${escapeHtml(statusView(row).label)}</span><h3>${escapeHtml(row.name)}</h3><small>SKU ${escapeHtml(row.merchant_sku || "—")}</small><p>${escapeHtml(row.state?.last_error_message || row.state?.status_reason || "Проверьте настройки товара")}</p></div>
+    <div>${scanPriorityBadge(row)}<span class="fast-status ${statusView(row).kind}">${escapeHtml(statusView(row).label)}</span><h3>${escapeHtml(row.name)}</h3><small>SKU ${escapeHtml(row.merchant_sku || "—")}</small><p>${escapeHtml(row.state?.last_error_message || row.state?.status_reason || "Проверьте настройки товара")}</p></div>
     <div class="floor-action"><button class="button secondary edit-policy" type="button">Настроить</button>${row.state?.automatic_writes_paused ? '<button class="button resume-product" type="button">Возобновить</button>' : ""}${removeButton}</div>
   </article>`).join("") || '<p class="fast-card-reason">Товаров, требующих внимания, нет.</p>';
 };
@@ -160,12 +167,15 @@ const card = (row) => {
   const state = row.state || {};
   const view = statusView(row);
   const source = row.current_source || {};
-  const scanDue = !state.next_scan_at || new Date(state.next_scan_at).getTime() <= Date.now();
+  const manualScanAt = row.manual_scan_at ?? state.next_scan_at;
+  const scanDue = !manualScanAt || new Date(manualScanAt).getTime() <= Date.now();
   const canRun = row.policy.enabled && !state.automatic_writes_paused && (!workingStatuses.has(view.status) || view.status === "queued") && scanDue;
   const positionMode = (source.kind || state.source_kind) === "supplier";
+  const policyInterval = row.policy.pricing_mode === "automation" ? row.policy.automation_config?.monitor_seconds || 120 : row.policy.scan_interval_seconds;
+  const scanInterval = state.priority_scan_interval_seconds || policyInterval;
   return `<article class="fast-card ${view.kind}" data-product-id="${row.product_id}">
     <div class="fast-card-head">
-      <div class="fast-card-title"><span class="fast-status ${view.kind}">${escapeHtml(view.label)}</span>${productPhoto(row)}<div><h3>${escapeHtml(row.name)}</h3><p>Kaspi ${escapeHtml(row.kaspi_product_id)} · SKU ${escapeHtml(row.merchant_sku || "—")}${row.brand ? ` · ${escapeHtml(row.brand)}` : ""}</p></div></div>
+      <div class="fast-card-title"><span class="fast-status ${view.kind}">${escapeHtml(view.label)}</span>${productPhoto(row)}<div>${scanPriorityBadge(row)}<h3>${escapeHtml(row.name)}</h3><p>Kaspi ${escapeHtml(row.kaspi_product_id)} · SKU ${escapeHtml(row.merchant_sku || "—")}${row.brand ? ` · ${escapeHtml(row.brand)}` : ""}</p></div></div>
       <div class="fast-card-actions"><button class="button secondary edit-policy" type="button">Настроить</button>${state.automatic_writes_paused ? '<button class="button resume-product" type="button">Возобновить</button>' : `<button class="button run-now" type="button" ${canRun ? "" : "disabled"}>Проверить сейчас</button>`}${removeButton}</div>
     </div>
     <div class="fast-card-grid">
@@ -179,7 +189,7 @@ const card = (row) => {
       <div><span>Цена карточки</span><strong>${money(state.page_visible_price_kzt)}</strong><small>${state.market_context_ok ? "контекст подтверждён" : "ожидает подтверждения"}</small></div>
       <div><span>Последний scan</span><strong>${dateTime(state.last_scanned_at)}</strong><small>следующий ${dateTime(state.next_scan_at)}</small></div>
       <div><span>Последний apply</span><strong>${dateTime(state.last_applied_at)}</strong><small>${state.last_operation_id ? `operation ${escapeHtml(state.last_operation_id)}` : "операций ещё нет"}</small></div>
-      <div><span>Интервал</span><strong>${Number(row.policy.pricing_mode === "automation" ? row.policy.automation_config?.monitor_seconds || 120 : row.policy.scan_interval_seconds) / 60} мин.</strong><small>проверка и максимум один write · аномалия ${Number(row.policy.max_undercut_gap_percent)}%</small></div>
+      <div><span>Плановый интервал проверки</span><strong>${Number(scanInterval) / 60} мин.</strong><small>между записями от ${Math.max(300, Number(policyInterval)) / 60} мин. · аномалия ${Number(row.policy.max_undercut_gap_percent)}%</small></div>
       <div><span>Фильтр доставки</span><strong>${row.policy.pricing_mode === "automation" ? "По стратегии автоматизации" : "Позже на 1 день — не конкурент"}</strong><small>при физическом остатке; неизвестный срок не исключается</small></div>
       <div><span>Цикл BARWORK ↔ LeoXpress</span><strong>${money(row.policy.owned_price_band_kzt)}</strong><small>якорь ${money(state.owned_cycle_anchor_price_kzt)}</small></div>
       <div><span>Agent / версия решения</span><strong>${escapeHtml(state.last_agent_id || "—")}</strong><small>state v${Number(state.state_version || 0)}</small></div>

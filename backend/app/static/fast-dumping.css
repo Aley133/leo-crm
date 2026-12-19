@@ -23,3 +23,8 @@
 .fast-metrics .metric .metric-chevron{display:inline-block;color:inherit}
 
 .automation-control{grid-column:1/-1;display:flex;flex-wrap:wrap;align-items:center;gap:12px}.automation-control small{color:var(--muted,#64748b)}.automation-control button[aria-pressed="true"]{background:#175cd3;color:#fff;border-color:#175cd3}.automation-control button{transition:background .2s,color .2s,border-color .2s}
+
+.fast-priority{display:inline-grid;place-items:center;min-width:24px;height:21px;margin:0 6px 4px 0;padding:0 4px;border-radius:6px;font-size:12px;font-weight:800}
+.fast-priority-a{background:#174f91;color:#d6ebff}
+.fast-priority-b{background:#4e438e;color:#eee9ff}
+.fast-priority-c{background:#37475b;color:#e0e9f2}

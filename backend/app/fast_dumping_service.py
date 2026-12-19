@@ -8,7 +8,7 @@ from time import monotonic
 from typing import Any
 from uuid import uuid4
 
-from sqlalchemy import and_, case, delete, or_, select, update
+from sqlalchemy import and_, case, delete, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .commerce.profit_calculator import calculate_line_economics
@@ -23,6 +23,7 @@ from .fast_dumping_models import (
     FastDumpingPolicy,
     FastDumpingState,
 )
+from .fast_dumping_priority import PRIORITY_ORDER, reserve_scan_claim
 from .fast_dumping_pricing import (
     FastPriceDecision,
     decide_fast_price,
@@ -383,8 +384,22 @@ def _policy_interval_seconds(policy: FastDumpingPolicy) -> int:
     return max(MIN_SCAN_INTERVAL_SECONDS, configured)
 
 
-def _next_scan(policy: FastDumpingPolicy, *, now: datetime | None = None) -> datetime:
-    return (now or utcnow()) + timedelta(seconds=_policy_interval_seconds(policy))
+def _next_scan(policy: FastDumpingPolicy, *, state: FastDumpingState, now: datetime) -> datetime:
+    interval = state.priority_scan_interval_seconds or _policy_interval_seconds(policy)
+    return now + timedelta(seconds=interval)
+
+
+def manual_scan_allowed_at(state: FastDumpingState, policy: FastDumpingPolicy) -> datetime | None:
+    scheduled = _aware(state.next_scan_at)
+    last_scan = _aware(state.last_scanned_at)
+    if not (scheduled and last_scan and state.priority_scan_interval_seconds and not state.active_job_id):
+        return scheduled
+    # Manual checks retain their prior cooldown even if a regular check has
+    # been scheduled far ahead. Retry and write deadlines retain their timers.
+    last_operation = max(last_scan, _aware(state.last_applied_at) or last_scan)
+    if scheduled >= last_operation + timedelta(seconds=state.priority_scan_interval_seconds):
+        return min(scheduled, last_operation + timedelta(seconds=_policy_interval_seconds(policy)))
+    return scheduled
 
 
 def _next_write_allowed_at(
@@ -736,6 +751,7 @@ def schedule_due_scans(
     limit: int = 20,
     now: datetime | None = None,
     recover_inventory_transitions: bool = True,
+    priority_active: bool = False,
 ) -> int:
     checked_at = now or utcnow()
     priority_queued = (
@@ -743,6 +759,12 @@ def schedule_due_scans(
         if recover_inventory_transitions
         else 0
     )
+    if priority_active:
+        queued = db.scalar(select(func.count()).select_from(FastDumpingJob).where(
+            FastDumpingJob.workspace_id == workspace_id, FastDumpingJob.status == "queued_scan"))
+        limit = min(limit, 24 - queued)
+        if limit <= 0:
+            return priority_queued
     missing_own_offer_with_stock = and_(
         FastDumpingState.status == "own_offer_missing",
         FastDumpingState.inventory_on_hand > 0,
@@ -750,6 +772,17 @@ def schedule_due_scans(
     )
     retry_legacy_pause = and_(missing_own_offer_with_stock,
         FastDumpingState.pause_reason.startswith("Наша строка продавца не найдена."))
+    priority_sort = (
+        (case((and_(missing_own_offer_with_stock,
+                    FastDumpingState.last_scanned_at >= checked_at - timedelta(minutes=3)), 0), else_=1),
+         FastDumpingState.next_scan_at.asc().nulls_first())
+        if priority_active else (
+            case((missing_own_offer_with_stock, 0), else_=1),
+            case((FastDumpingState.last_scanned_at.is_(None), 0), else_=1),
+            case((FastDumpingPolicy.pricing_mode == "automation", 0), else_=1),
+            FastDumpingState.next_scan_at,
+        )
+    )
     candidates = db.execute(
         select(FastDumpingState, FastDumpingPolicy)
         .join(
@@ -770,10 +803,7 @@ def schedule_due_scans(
                 FastDumpingState.next_scan_at <= checked_at,
             ),
         )
-        .order_by(case((missing_own_offer_with_stock, 0), else_=1),
-                  case((FastDumpingState.last_scanned_at.is_(None), 0), else_=1),
-                  case((FastDumpingPolicy.pricing_mode == "automation", 0), else_=1),
-                  FastDumpingState.next_scan_at, FastDumpingState.id)
+        .order_by(*priority_sort, FastDumpingState.id)
         .limit(max(1, min(100, int(limit))))
         .with_for_update(skip_locked=True, of=FastDumpingState)
     ).all()
@@ -783,12 +813,16 @@ def schedule_due_scans(
     pending = []
     for state, policy in candidates:
         reason = "scheduled"
+        last_scan = _aware(state.last_scanned_at)
+        next_scan = _aware(state.next_scan_at)
+        first_retry = bool(last_scan and next_scan
+                           and next_scan - last_scan <= timedelta(seconds=OWN_OFFER_FIRST_RETRY_SECONDS))
         if state.automatic_writes_paused:
             # This historical pause only means that a previous read missed our
             # offer. The new scan still has to confirm it before any write.
             state.automatic_writes_paused = False
             state.pause_reason = None
-        if state.status == "own_offer_missing":
+        if state.status == "own_offer_missing" and (not priority_active or first_retry):
             reason = "retry_missing_own_offer"
         job = FastDumpingJob(
             workspace_id=workspace_id,
@@ -825,6 +859,8 @@ def maintain_workspace_queue(db: Session, *, workspace_id: int) -> None:
         db,
         workspace_id=workspace_id,
         recover_inventory_transitions=_reserve_inventory_recovery(workspace_id),
+        priority_active=db.scalar(select(Workspace.fast_scan_priority_refreshed_at)
+                                  .where(Workspace.id == workspace_id)) is not None,
     )
 
 
@@ -841,6 +877,13 @@ def claim_job(
     if maintain_queue:
         maintain_workspace_queue(db, workspace_id=workspace_id)
     now = utcnow()
+    pacing = db.execute(select(Workspace.fast_scan_priority_refreshed_at, Workspace.fast_next_scan_claim_at)
+                        .where(Workspace.id == workspace_id)).one_or_none()
+    priority_active = pacing is not None and pacing.fast_scan_priority_refreshed_at is not None
+    next_claim = pacing.fast_next_scan_claim_at if priority_active else None
+    scan_permitted = next_claim is None or next_claim <= now
+    if queue_lane == "scan" and not scan_permitted:
+        return None
     is_scan = FastDumpingJob.status == "queued_scan"
     due = or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= now)
     scan_only = False
@@ -880,6 +923,8 @@ def claim_job(
     ))
     aged_scan = and_(is_scan, FastDumpingJob.created_at <= now - timedelta(minutes=15),
                      scan_streak % 2 == 1)
+    # Reserve a turn for the oldest periodic job even when A keeps receiving orders.
+    oldest_scan_turn = priority_active and scan_streak % 5 == 4
     # User connections must not sit behind hours of periodic backlog. Reserve
     # a scan after three write/verify claims too, so confirmations cannot starve
     # every other card. Normal traffic retains the 4:1 rocket/ordinary share;
@@ -891,7 +936,9 @@ def claim_job(
         (and_(FastDumpingJob.status == "queued_verify", prefer_verify), -1),
         (FastDumpingJob.status == "queued_apply", 0),
         (FastDumpingJob.status == "queued_verify", 1),
-        (aged_scan, 2),
+        (and_(is_scan, oldest_scan_turn), 2),
+        (and_(aged_scan, not priority_active), 2),
+        (and_(is_scan, priority_active), 3),
         (FastDumpingPolicy.pricing_mode == "automation", 3 if prefer_auto else 4),
         else_=4 if prefer_auto else 3,
     )
@@ -904,11 +951,15 @@ def claim_job(
             FastDumpingPolicy.workspace_id == workspace_id,
             FastDumpingState.workspace_id == workspace_id,
             FastDumpingJob.status.in_(queue_statuses),
+            or_(scan_permitted, ~is_scan),
             due,
         )
         .order_by(priority,
-                  case((aged_scan, 0), else_=1),
-                  case((and_(is_scan, FastDumpingState.last_scanned_at.is_(None)), 0), else_=1),
+                  case((and_(aged_scan, not priority_active), 0), else_=1),
+                  case((and_(is_scan, priority_active, not oldest_scan_turn),
+                        case(PRIORITY_ORDER, value=FastDumpingState.scan_priority, else_=2)), else_=0),
+                  case((and_(is_scan, not oldest_scan_turn,
+                             FastDumpingState.last_scanned_at.is_(None)), 0), else_=1),
                   FastDumpingJob.id)
         .limit(1)
         .with_for_update(skip_locked=True, of=(FastDumpingJob, FastDumpingState))
@@ -935,6 +986,11 @@ def claim_job(
             job.write_json = {}
             job.state_version = None
             job.scan_attempts = 0
+            _mark_scan_queued(state, job)
+
+    if job.status == "queued_scan" and priority_active:
+        if not reserve_scan_claim(db, workspace_id, next_claim, now):
+            return None
 
     if scan_only:
         job.write_json = {**(job.write_json or {}), "scan_only_offer_backlog": True}
@@ -1062,7 +1118,7 @@ def _finish_without_write(
     _clear_active_job(state, job)
     state.status = status
     state.status_reason = reason
-    state.next_scan_at = _next_scan(policy, now=now)
+    state.next_scan_at = _next_scan(policy, state=state, now=now)
 
 
 def block_unprofitable_write(
@@ -1161,7 +1217,10 @@ def complete_scan(
         state.status_reason = "Не удалось прочитать рынок Kaspi."
         state.last_error_code = job.error_code
         state.last_error_message = job.error_message
-        state.next_scan_at = _next_scan(policy, now=now)
+        state.next_scan_at = (
+            min(_next_scan(policy, state=state, now=now), now + timedelta(minutes=15))
+            if state.priority_scan_interval_seconds else _next_scan(policy, state=state, now=now)
+        )
         return {"status": state.status, "queued_apply": False}
 
     owned_merchant_ids, owned_merchant_names = _owned_shop_identities(db)
@@ -1290,7 +1349,8 @@ def complete_scan(
         )
         return {"status": state.status, "queued_apply": False}
     if state.own_price_kzt is None:
-        first_miss = state.decision_status != "own_offer_missing"
+        first_miss = (state.decision_status != "own_offer_missing"
+                      or (job.reason or "").startswith("inventory_priority:"))
         state.target_price_kzt = None
         state.decision_status = "own_offer_missing"
         _finish_without_write(
@@ -1303,6 +1363,8 @@ def complete_scan(
         )
         if first_miss:
             state.next_scan_at = now + timedelta(seconds=OWN_OFFER_FIRST_RETRY_SECONDS)
+        elif state.priority_scan_interval_seconds and job.reason == "retry_missing_own_offer":
+            state.next_scan_at = now + timedelta(minutes=5)
         return {"status": state.status, "queued_apply": False}
 
     decision = _decide_policy_price(db=db, policy=policy, state=state, source=source,
@@ -1373,7 +1435,7 @@ def complete_scan(
             ),
             now=now,
         )
-        state.next_scan_at = min(write_allowed_at, _next_scan(policy, now=now)) if policy.pricing_mode == "automation" else write_allowed_at
+        state.next_scan_at = min(write_allowed_at, _next_scan(policy, state=state, now=now)) if policy.pricing_mode == "automation" else write_allowed_at
         return {
             "status": state.status,
             "queued_apply": False,
@@ -1465,7 +1527,7 @@ def prepare_apply(
         state.status_reason = (
             "Повторная запись цены отложена до окончания выбранного интервала."
         )
-        state.next_scan_at = min(cooldown_until, _next_scan(policy, now=now)) if policy.pricing_mode == "automation" else cooldown_until
+        state.next_scan_at = min(cooldown_until, _next_scan(policy, state=state, now=now)) if policy.pricing_mode == "automation" else cooldown_until
         return {
             "ready": False,
             "cooldown": True,
@@ -1634,11 +1696,11 @@ def complete_apply(
         state.last_applied_at = now
         state.last_error_code = None
         state.last_error_message = None
-        state.next_scan_at = _next_scan(policy, now=now)
+        state.next_scan_at = _next_scan(policy, state=state, now=now)
         return {"status": state.status, "verified": True}
 
     if accepted:
-        verify_at = _next_scan(policy, now=now)
+        verify_at = now + timedelta(seconds=_policy_interval_seconds(policy))
         job.status = "queued_verify"
         job.agent_id = None
         job.completed_at = None
@@ -1673,7 +1735,7 @@ def complete_apply(
     state.status_reason = error_message
     state.last_error_code = error_code
     state.last_error_message = error_message
-    state.next_scan_at = _next_scan(policy, now=now)
+    state.next_scan_at = _next_scan(policy, state=state, now=now)
     return {"status": state.status, "verified": False}
 
 
@@ -1728,7 +1790,7 @@ def complete_verification(
         state.last_error_message = None
         state.automatic_writes_paused = False
         state.pause_reason = None
-        state.next_scan_at = _next_scan(policy, now=now)
+        state.next_scan_at = _next_scan(policy, state=state, now=now)
         return {"status": state.status, "verified": True}
 
     if verification_succeeded and observed is not None:
@@ -1755,7 +1817,7 @@ def complete_verification(
     state.last_error_message = job.error_message
     state.automatic_writes_paused = False
     state.pause_reason = None
-    state.next_scan_at = _next_scan(policy, now=now)
+    state.next_scan_at = _next_scan(policy, state=state, now=now)
     return {
         "status": state.status,
         "verified": False,
