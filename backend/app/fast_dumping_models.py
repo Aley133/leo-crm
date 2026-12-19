@@ -175,6 +175,8 @@ class FastDumpingState(WorkspaceOwned, Base):
         index=True,
     )
     decision_status: Mapped[str | None] = mapped_column(String(48), nullable=True, index=True)
+    scan_priority: Mapped[str | None] = mapped_column(String(1), nullable=True)
+    priority_scan_interval_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     status_reason: Mapped[str | None] = mapped_column(Text, nullable=True)
     source_kind: Mapped[str | None] = mapped_column(String(32), nullable=True)
     source_name: Mapped[str | None] = mapped_column(String(255), nullable=True)

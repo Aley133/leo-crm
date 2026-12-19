@@ -24,6 +24,7 @@ from .fast_dumping_models import (
 from .fast_dumping_service import (
     cancel_active_job,
     ensure_state,
+    manual_scan_allowed_at,
     queue_scan,
     resume_automatic_writes,
     utcnow,
@@ -113,6 +114,8 @@ def _state_payload(
         "id": state.id,
         "status": state.status,
         "decision_status": state.decision_status,
+        "scan_priority": None if state.automatic_writes_paused else state.scan_priority,
+        "priority_scan_interval_seconds": state.priority_scan_interval_seconds,
         "status_reason": state.status_reason,
         "source_kind": state.source_kind,
         "source_name": state.source_name,
@@ -204,6 +207,7 @@ def list_fast_dumping_products(db: Session = Depends(get_db)) -> dict:
                 "sale_enabled": bool(product.sale_enabled),
                 "policy": _policy_payload(policy),
                 "state": _state_payload(state),
+                "manual_scan_at": manual_scan_allowed_at(state, policy) if state else None,
                 "current_inventory_on_hand": stock,
                 "current_source": (
                     None
@@ -472,7 +476,7 @@ def run_fast_dumping_now(
             status_code=409,
             detail=state.pause_reason or "Сначала снимите защитную паузу.",
         )
-    next_scan_at = state.next_scan_at
+    next_scan_at = manual_scan_allowed_at(state, policy)
     if next_scan_at is not None:
         if next_scan_at.tzinfo is None:
             next_scan_at = next_scan_at.replace(tzinfo=UTC)

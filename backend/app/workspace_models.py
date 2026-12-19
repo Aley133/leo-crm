@@ -6,6 +6,7 @@ from sqlalchemy import Boolean, DateTime, ForeignKey, Integer, String, Text, Uni
 from sqlalchemy.orm import Mapped, mapped_column
 
 from .db import Base
+from .db_types import UTCDateTime
 
 
 class Workspace(Base):
@@ -14,6 +15,8 @@ class Workspace(Base):
     id: Mapped[int] = mapped_column(primary_key=True)
     name: Mapped[str] = mapped_column(String(255), nullable=False)
     slug: Mapped[str] = mapped_column(String(64), nullable=False, unique=True, index=True)
+    fast_scan_priority_refreshed_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
+    fast_next_scan_claim_at: Mapped[datetime | None] = mapped_column(UTCDateTime())
     is_active: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,

@@ -4,12 +4,14 @@ from __future__ import annotations
 import asyncio
 import logging
 from datetime import UTC, datetime
+from time import monotonic
 
 from sqlalchemy import func, select, text
 
 from .db import SessionLocal, background_database_available
 from .fast_dumping_diagnostics import trace_fast_operation
 from .fast_dumping_models import FastDumpingPolicy
+from .fast_dumping_priority import refresh_scan_priorities
 from .fast_dumping_service import maintain_workspace_queue
 from .fast_dumping_uow import fast_unit_of_work
 from .workspace_context import workspace_context
@@ -20,10 +22,29 @@ _LOGGER = logging.getLogger("uvicorn.error")
 INTERVAL_SECONDS = 10
 STATUS = {"status": "idle", "finished_at": None, "workspaces": 0}
 _LAST_WORKSPACE = 0
+_PRIORITY_RETRY_AT: dict[int, float] = {}
 
 
 def _pool_has_room() -> bool:
     return background_database_available()
+
+
+def _refresh_priorities(db, workspace_id: int) -> None:
+    checked_at = monotonic()
+    if checked_at < _PRIORITY_RETRY_AT.get(workspace_id, 0):
+        return
+    _PRIORITY_RETRY_AT[workspace_id] = checked_at + 60
+    try:
+        with db.begin():
+            if db.bind.dialect.name == "postgresql":
+                if not db.scalar(select(func.pg_try_advisory_xact_lock(172901, workspace_id))):
+                    return
+                db.execute(text("SET LOCAL lock_timeout = '1s'"))
+                db.execute(text("SET LOCAL statement_timeout = '5s'"))
+            refresh_scan_priorities(db, workspace_id, datetime.now(UTC))
+    except Exception as exc:
+        _LOGGER.warning("Fast scan priority refresh workspace=%s failed=%s",
+                        workspace_id, type(exc).__name__)
 
 
 def run_maintenance_cycle() -> None:
@@ -61,6 +82,8 @@ def run_maintenance_cycle() -> None:
                     recover_preorder_inspections(db, workspace_id)
                     db.commit()
                     trace.outcome = "completed"
+                # Keep the current queue committed if accounting is slow or unavailable.
+                _refresh_priorities(db, workspace_id)
                 completed += 1
         except Exception as exc:
             failures += 1
