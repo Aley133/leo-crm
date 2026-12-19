@@ -4,6 +4,7 @@ from decimal import Decimal
 
 from sqlalchemy.orm import Session
 
+from backend.app import fast_dumping_agent_api as agent_api
 from backend.app import fast_dumping_service as service
 from backend.app.fast_dumping_api import list_fast_dumping_products
 from backend.app.fast_dumping_models import FastDumpingPolicy, FastDumpingState
@@ -126,6 +127,7 @@ def test_pacing_survives_session_restart_and_leaves_offer_lane_open(db_session, 
     with Session(db_session.bind) as restarted:
         with workspace_context(1):
             assert service.claim_job(restarted, workspace_id=1, agent_id="agent", queue_lane="scan", maintain_queue=False) is None
+            assert restarted.info[service.SCAN_CLAIM_WAIT_KEY] == NOW + timedelta(seconds=20)
             offer = service.claim_job(restarted, workspace_id=1, agent_id="agent", queue_lane="offer", maintain_queue=False)
             assert offer.id == ids[1, "verify"]
             restarted.commit()
@@ -150,3 +152,19 @@ def test_priority_interval_does_not_extend_legacy_manual_or_write_cooldown(db_se
         assert state.next_scan_at == NOW + timedelta(hours=2)
         assert service.manual_scan_allowed_at(state, policy) == NOW + timedelta(minutes=10)
         assert service._next_write_allowed_at(state, policy) == NOW + timedelta(minutes=10)
+
+
+def test_agent_is_told_when_its_scan_slot_opens(db_session, monkeypatch):
+    db_session.add(Workspace(id=1, slug="shop1", name="Shop 1",
+                             fast_scan_priority_refreshed_at=NOW,
+                             fast_next_scan_claim_at=NOW + timedelta(seconds=5.5)))
+    db_session.commit()
+    monkeypatch.setattr(service, "utcnow", lambda: NOW)
+    monkeypatch.setattr(agent_api, "_now", lambda: NOW)
+    monkeypatch.setattr(agent_api, "_validate_workspace_merchant", lambda *args, **kwargs: None)
+    monkeypatch.setattr(agent_api, "_CLAIM_NOT_BEFORE", {})
+    monkeypatch.setattr(agent_api, "_LANE_IDLE_UNTIL", {})
+    monkeypatch.setattr(agent_api, "_CLAIMS_IN_FLIGHT", set())
+    monkeypatch.setattr(agent_api, "_HEARTBEATS", {})
+    payload = agent_api.FastAgentIdentity(agent_id="agent", merchant_uid="merchant", queue_lane="scan")
+    assert agent_api.claim(payload, db_session) == {"job": None, "retry_after_seconds": 6, "throttled": True}

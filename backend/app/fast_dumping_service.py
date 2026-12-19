@@ -62,6 +62,7 @@ _AUTO_SCAN_STREAK: dict[int, int] = {}
 _NON_SCAN_STREAK: dict[int, int] = {}
 _OFFER_APPLY_STREAK: dict[int, int] = {}
 _AUTO_QUEUE_LOCK = Lock()
+SCAN_CLAIM_WAIT_KEY = "fast_scan_claim_wait_until"
 _HISTORY_PRUNE_NOT_BEFORE: dict[int, float] = {}
 _INVENTORY_RECOVERY_LOCK = Lock()
 _INVENTORY_RECOVERY_NOT_BEFORE: dict[int, float] = {}
@@ -872,6 +873,7 @@ def claim_job(
     queue_lane: str = "all",
     maintain_queue: bool = True,
 ) -> FastDumpingJob | None:
+    db.info.pop(SCAN_CLAIM_WAIT_KEY, None)
     if queue_lane not in {"all", "scan", "offer"}:
         raise ValueError("Unknown Fast queue lane")
     if maintain_queue:
@@ -883,6 +885,7 @@ def claim_job(
     next_claim = pacing.fast_next_scan_claim_at if priority_active else None
     scan_permitted = next_claim is None or next_claim <= now
     if queue_lane == "scan" and not scan_permitted:
+        db.info[SCAN_CLAIM_WAIT_KEY] = next_claim
         return None
     is_scan = FastDumpingJob.status == "queued_scan"
     due = or_(FastDumpingJob.not_before_at.is_(None), FastDumpingJob.not_before_at <= now)
@@ -965,6 +968,8 @@ def claim_job(
         .with_for_update(skip_locked=True, of=(FastDumpingJob, FastDumpingState))
     ).first()
     if claimed is None:
+        if queue_lane == "all" and not scan_permitted:
+            db.info[SCAN_CLAIM_WAIT_KEY] = next_claim
         return None
     job, state, _policy = claimed
     # The queue SELECT already locked this exact state with SKIP LOCKED.
