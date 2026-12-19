@@ -7,7 +7,7 @@ from sqlalchemy.orm import Session
 from backend.app import fast_dumping_agent_api as agent_api
 from backend.app import fast_dumping_service as service
 from backend.app.fast_dumping_api import list_fast_dumping_products
-from backend.app.fast_dumping_models import FastDumpingPolicy, FastDumpingState
+from backend.app.fast_dumping_models import FastDumpingJob, FastDumpingPolicy, FastDumpingState
 from backend.app.fast_dumping_priority import PERIODIC_BUDGET_PER_MINUTE, priority_intervals, refresh_scan_priorities
 from backend.app.models import MarketplaceAccount, MarketplaceOrder, MarketplaceOrderLine, Product
 from backend.app.workspace_context import workspace_context
@@ -187,3 +187,18 @@ def test_due_priority_a_takes_next_free_queue_slot_before_older_background_scan(
                                          priority_active=True, recover_inventory_transitions=False) == 1
         assert hot.active_job_id is not None
         assert cold.active_job_id is None
+
+
+def test_unlinked_scan_does_not_use_a_slot_in_the_active_queue(db_session):
+    with workspace_context(1):
+        product, policy, state = _product(db_session, "current-product")
+        db_session.add_all([
+            FastDumpingJob(workspace_id=1, policy_id=policy.id, product_id=product.id,
+                           status="queued_scan", reason="scheduled")
+            for _ in range(24)
+        ])
+        state.next_scan_at = NOW
+        db_session.commit()
+        assert service.schedule_due_scans(db_session, workspace_id=1, now=NOW,
+                                         priority_active=True, recover_inventory_transitions=False) == 1
+        assert state.active_job_id is not None

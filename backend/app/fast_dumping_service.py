@@ -761,8 +761,14 @@ def schedule_due_scans(
         else 0
     )
     if priority_active:
-        queued = db.scalar(select(func.count()).select_from(FastDumpingJob).where(
-            FastDumpingJob.workspace_id == workspace_id, FastDumpingJob.status == "queued_scan"))
+        queued = db.scalar(
+            select(func.count())
+            .select_from(FastDumpingJob)
+            .join(FastDumpingState, FastDumpingState.active_job_id == FastDumpingJob.id)
+            .where(FastDumpingJob.workspace_id == workspace_id,
+                   FastDumpingState.workspace_id == workspace_id,
+                   FastDumpingJob.status == "queued_scan")
+        )
         limit = min(limit, 24 - queued)
         if limit <= 0:
             return priority_queued
