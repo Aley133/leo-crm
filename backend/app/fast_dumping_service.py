@@ -776,6 +776,7 @@ def schedule_due_scans(
     priority_sort = (
         (case((and_(missing_own_offer_with_stock,
                     FastDumpingState.last_scanned_at >= checked_at - timedelta(minutes=3)), 0), else_=1),
+         case((FastDumpingState.scan_priority == "A", 0), else_=1),
          FastDumpingState.next_scan_at.asc().nulls_first())
         if priority_active else (
             case((missing_own_offer_with_stock, 0), else_=1),
