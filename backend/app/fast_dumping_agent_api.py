@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from datetime import UTC, datetime, timedelta
+from math import ceil
 import os
 from threading import Lock
 from time import monotonic
@@ -15,6 +16,7 @@ from sqlalchemy.orm import Session
 from .auth import require_service_token
 from .db import get_unscoped_db
 from .fast_dumping_service import (
+    SCAN_CLAIM_WAIT_KEY,
     claim_job,
     complete_apply,
     complete_scan,
@@ -475,6 +477,9 @@ def claim(
                 db.rollback()
                 raise _conflict(exc) from exc
             idle_seconds = _IDLE_CLAIM_INTERVAL_SECONDS if payload.queue_lane == "all" else _LANE_IDLE_SECONDS
+            paced_until = db.info.pop(SCAN_CLAIM_WAIT_KEY, None)
+            if paced_until is not None:
+                idle_seconds = max(_MIN_CLAIM_INTERVAL_SECONDS, ceil((paced_until - _now()).total_seconds()))
             if result is None:
                 _defer_claims(
                     payload.workspace_id,
@@ -486,6 +491,7 @@ def claim(
                 "retry_after_seconds": (
                     int(idle_seconds) if result is None else 0
                 ),
+                **({"throttled": True} if paced_until is not None else {}),
             }
     finally:
         _release_claim_execution(payload.workspace_id)

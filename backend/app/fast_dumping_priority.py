@@ -1,11 +1,12 @@
 """Plan periodic Fast scans from accounting demand, within one store's budget."""
 from __future__ import annotations
 
+from collections import defaultdict
 from datetime import UTC, datetime, timedelta
 from decimal import Decimal
 from math import ceil
 
-from sqlalchemy import and_, distinct, func, or_, select, update
+from sqlalchemy import and_, case, distinct, func, or_, select, update
 from sqlalchemy.orm import Session
 
 from .fast_dumping_models import FastDumpingPolicy, FastDumpingState
@@ -94,32 +95,42 @@ def refresh_scan_priorities(db: Session, workspace_id: int, now: datetime) -> No
                    for state_id, product_id, *_, priority, interval in rows
                    if plan.get(product_id, (None, None)) != (priority, interval)}
     if assignments:
-        states = db.scalars(
-            select(FastDumpingState).where(FastDumpingState.workspace_id == workspace_id,
-                                           FastDumpingState.id.in_(assignments))
-            .with_for_update(skip_locked=True)
+        state = FastDumpingState
+        locked = db.execute(
+            select(state.id, state.priority_scan_interval_seconds, state.active_job_id,
+                   state.last_scanned_at, state.next_scan_at)
+            .where(state.workspace_id == workspace_id, state.id.in_(assignments))
+            .order_by(state.id)
+            .with_for_update()
         ).all()
-        if len(states) != len(assignments):
-            return
-        for state in states:
-            priority, interval = assignments[state.id]
-            old_interval = state.priority_scan_interval_seconds
-            state.scan_priority = priority
-            state.priority_scan_interval_seconds = interval
+        state_ids_by_priority = defaultdict(list)
+        promotions = {}
+        for state_id, old_interval, job_id, last_scan, scheduled in locked:
+            priority, interval = assignments[state_id]
+            state_ids_by_priority[priority, interval].append(state_id)
             # Only bring a promoted periodic scan forward. Retry/verify deadlines
             # and jobs already in flight retain their own recovery schedule.
             if not (interval and old_interval and interval < old_interval
-                    and state.active_job_id is None and state.last_scanned_at and state.next_scan_at):
+                    and job_id is None and last_scan and scheduled):
                 continue
-            last_scan = state.last_scanned_at
             if last_scan.tzinfo is None:
                 last_scan = last_scan.replace(tzinfo=UTC)
-            scheduled = state.next_scan_at
             if scheduled.tzinfo is None:
                 scheduled = scheduled.replace(tzinfo=UTC)
             if scheduled == last_scan + timedelta(seconds=old_interval):
-                state.next_scan_at = min(scheduled, last_scan + timedelta(seconds=interval))
-        db.flush()
+                promotions[state_id] = last_scan + timedelta(seconds=interval)
+        # Bound the time rows are locked on a remote DB even when the C interval
+        # changes for the whole catalog. This is at most four grouped updates.
+        for (priority, interval), state_ids in state_ids_by_priority.items():
+            db.execute(update(state)
+                       .where(state.workspace_id == workspace_id, state.id.in_(state_ids))
+                       .values(scan_priority=priority, priority_scan_interval_seconds=interval)
+                       .execution_options(synchronize_session=False))
+        if promotions:
+            db.execute(update(state)
+                       .where(state.workspace_id == workspace_id, state.id.in_(promotions))
+                       .values(next_scan_at=case(promotions, value=state.id))
+                       .execution_options(synchronize_session=False))
     db.execute(update(Workspace).where(Workspace.id == workspace_id)
                .values(fast_scan_priority_refreshed_at=now))
 
