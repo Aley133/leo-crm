@@ -82,12 +82,24 @@ def test_accounting_rank_is_workspace_scoped_and_counts_distinct_issued_orders(d
     with workspace_context(1):
         refresh_scan_priorities(db_session, 1, NOW)
         db_session.commit()
+        db_session.expire_all()
         assert products[5][2].scan_priority == "B"
         assert products[6][2].scan_priority == "A"
         assert products[7][2].scan_priority == "C"
         assert withdrawn_state.scan_priority is None
         payload = list_fast_dumping_products(db_session)
         assert {row["product_id"]: row["state"]["scan_priority"] for row in payload["items"]}[second.id] == "A"
+        promoted = products[7][2]
+        promoted.last_scanned_at = NOW
+        promoted.next_scan_at = NOW + timedelta(hours=2)
+        for i in range(3):
+            _order(db_session, account1, cancelled, f"new-demand-{i}")
+        db_session.commit()
+        refresh_scan_priorities(db_session, 1, NOW + timedelta(minutes=31))
+        db_session.commit()
+        db_session.expire_all()
+        assert promoted.scan_priority == "A"
+        assert service._aware(promoted.next_scan_at) == NOW + timedelta(minutes=10)
 
 
 def test_pacing_survives_session_restart_and_leaves_offer_lane_open(db_session, monkeypatch):
