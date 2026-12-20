@@ -17,7 +17,8 @@ from .cancelled_returns import ALERT as RETURN_ALERT, current_alert, alert_messa
 from .db import SessionLocal
 from .market_recovery import EVENT_TYPE as MARKET_RECOVERY_EVENT, market_event_current, format_market_message
 from .models import OutboxEvent, Product
-from .monitoring import MonitorTarget, SupplierOfferState
+from .monitoring import MonitorTarget, SupplierOfferObservation, SupplierOfferState
+from .ozon_monitor_offer import OZON_EXACT_CARD_VERSION, ozon_exact_offer_identity
 from .suppliers import ProductBinding, SupplierProduct
 from .price_drop_alerts import (
     ALLOWED_PRICE_DROP_THRESHOLDS,
@@ -152,7 +153,8 @@ def _confirmed_offer(session: Session, payload: dict[str, object], *, now: datet
     Unchanged offers update last_checked_at without creating an observation.
     """
     initial_check = _timestamp(payload.get("price_checked_at"))
-    if payload.get("version") != 3 or initial_check is None:
+    is_ozon = str(payload.get("supplier_code") or "").casefold() == "ozon"
+    if payload.get("version") != (4 if is_ozon else 3) or initial_check is None:
         return "suppressed", "unverified legacy price alert"
     if now - initial_check > MAX_PRICE_ALERT_AGE or initial_check > now:
         return "suppressed", "price alert expired"
@@ -187,6 +189,23 @@ def _confirmed_offer(session: Session, payload: dict[str, object], *, now: datet
     checked_at = _timestamp(state.last_checked_at)
     if checked_at is None or checked_at <= initial_check or now - checked_at > MAX_CONFIRMATION_AGE:
         return "waiting", None
+    if is_ozon:
+        if state.adapter_schema_version != OZON_EXACT_CARD_VERSION:
+            return "suppressed", "Ozon price came from an unverified offer"
+        metadata = session.scalar(
+            select(SupplierOfferObservation.raw_metadata)
+            .where(
+                SupplierOfferObservation.supplier_product_id == supplier_product.id,
+                SupplierOfferObservation.fingerprint == state.fingerprint,
+                SupplierOfferObservation.adapter_schema_version == OZON_EXACT_CARD_VERSION,
+            )
+            .order_by(SupplierOfferObservation.observed_at.desc(), SupplierOfferObservation.id.desc())
+            .limit(1)
+        )
+        identity = ozon_exact_offer_identity(metadata, supplier_product.url)
+        if identity is None or list(identity) != payload.get("ozon_offer_identity"):
+            return "suppressed", "Ozon card or seller changed before confirmation"
+        payload["supplier_product_url"] = supplier_product.url
     payload["confirmed_at"] = checked_at.isoformat()
     payload["delivery_days"] = state.delivery_days
     return "ready", None

@@ -1,13 +1,20 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
+from urllib.parse import urlencode
 
 import pytest
 
+from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION
 from backend.app.supplier_adapters.base import AccessStrategy, AdapterRequest
 from backend.app.supplier_adapters.errors import AdapterBlockedError, AdapterParseError
 from tools.ozon_http import adapter as adapter_module
 from tools.ozon_http.adapter import OzonSessionHttpAdapter
+from tools.ozon_http.session_client import OzonSessionHttpClient
+
+
+URL = "https://www.ozon.kz/product/pinned-123456789/"
 
 
 class FakeResolver:
@@ -18,124 +25,99 @@ class FakeResolver:
         return None
 
 
-class FakeClient:
-    result = {}
-    page_result = {}
-
-    def __init__(self, _profile):
-        pass
-
-    def product_price_hints(self, url):
-        assert url.endswith("-123456789/")
-        return self.result
-
-    def product_page_price(self, url, product_id=None):
-        assert url.endswith("-123456789/")
-        assert product_id in {None, "123456789"}
-        return self.page_result
-
-    def close(self):
-        pass
-
-
-def _request():
-    return AdapterRequest(
-        supplier_product_id=17,
-        url="https://www.ozon.kz/product/example-123456789/",
-        external_id="999999999",
+@pytest.fixture
+def client(monkeypatch):
+    client = object.__new__(OzonSessionHttpClient)
+    client.config = SimpleNamespace(expected_currency="KZT")
+    client.profile = SimpleNamespace(
+        origin="https://www.ozon.kz",
+        rewritten_page_url=lambda url: url,
+        request_headers_for_page=lambda url: {},
     )
+    client.close = lambda: None
+    monkeypatch.setattr(adapter_module, "OzonSessionHttpClient", lambda _profile: client)
+    return client
 
 
-def test_session_adapter_returns_normalized_kzt_other_offer(monkeypatch) -> None:
-    FakeClient.result = {
-        "ok": True,
-        "attempt": {"status_code": 200, "blocked": False},
-        "product_id": "123456789",
-        "other_offer_count": 2,
-        "cheaper_price_kzt": 4990,
-        "cheaper_offer": {"offer_sku": "offer-1", "seller_name": "Supplier", "delivery_days": 2, "product_url": "https://www.ozon.kz/product/selected-987654321/", "seller_id": "seller-7"},
+def _read():
+    return asyncio.run(OzonSessionHttpAdapter(FakeResolver()).fetch(AdapterRequest(17, URL, "999999999")))
+
+
+def _attempt(price: str | None = "12 865 ₸", *, final_url: str = URL) -> dict:
+    return {
+        "status_code": 200,
+        "blocked": False,
+        "final_url": final_url,
+        "payload": {"widgetStates": {
+            "webPrice-123456789-default-1": {
+                "finalPrice": price,
+                "oldPrice": "37 963 ₸",
+                "installmentPrice": "3 217 ₸",
+                "cheaperOffer": {"finalPrice": "5 886 ₸"},
+                "seller": {"id": "42", "name": "Поставщик"},
+            },
+            "webOtherOffersFromSellers-123456789-default-1": {
+                "title": "Есть дешевле от 5 886 ₸",
+                "price": "5 886 ₸",
+            },
+            "webRecommendation-123456789-default-1": {"price": "500 ₸"},
+            "webPrice-987654321-default-1": {"finalPrice": "5 886 ₸"},
+        }},
     }
-    monkeypatch.setattr(adapter_module, "OzonSessionHttpClient", FakeClient)
-    adapter = OzonSessionHttpAdapter(FakeResolver())
-    offer = asyncio.run(adapter.fetch(_request()))
-    assert offer.price == 4990
+
+
+def test_monitor_reads_the_pinned_price_without_opening_other_sellers(client):
+    def storefront(url, *, headers):
+        assert url == URL
+        return _attempt()
+    client._do = storefront
+    offer = _read()
+    assert offer.price == 12865
     assert offer.currency == "KZT"
-    assert offer.delivery_days == 2
-    assert offer.access_strategy if hasattr(offer, "access_strategy") else True
-    assert adapter.access_strategy == AccessStrategy.DIRECT_HTTP
-    assert offer.raw_metadata["browser_used"] is False
-    assert offer.raw_metadata["offer_product_url"] == "https://www.ozon.kz/product/selected-987654321/"
-    assert offer.raw_metadata["seller_id"] == "seller-7"
+    assert offer.seller == "Поставщик"
+    assert offer.adapter_schema_version == OZON_EXACT_CARD_VERSION
+    assert OzonSessionHttpAdapter.access_strategy == AccessStrategy.DIRECT_HTTP
+    assert offer.raw_metadata["offer_product_url"] == URL
+    assert offer.raw_metadata["offer_sku"] == "123456789"
+    assert offer.raw_metadata["seller_id"] == "42"
+    assert offer.raw_metadata["source"] == "product_page.webPrice-123456789-default-1.finalPrice"
 
 
-def test_session_adapter_does_not_turn_missing_price_into_out_of_stock(monkeypatch) -> None:
-    FakeClient.result = {"ok": True, "attempt": {"status_code": 200}, "cheaper_price_kzt": None}
-    FakeClient.page_result = {
-        "ok": False,
-        "attempt": {"status_code": 200, "blocked": False},
-        "product_id": "123456789",
-        "price_kzt": None,
-    }
-    monkeypatch.setattr(adapter_module, "OzonSessionHttpClient", FakeClient)
+def test_monitor_rejects_redirect_to_a_cheaper_product(client):
+    redirect = "https://www.ozon.kz/page/json/v2?" + urlencode({"url": "/product/other-987654321/"})
+    client._do = lambda *args, **kwargs: _attempt(final_url=redirect)
     with pytest.raises(AdapterParseError):
-        asyncio.run(OzonSessionHttpAdapter(FakeResolver()).fetch(_request()))
+        _read()
 
 
-def test_session_adapter_reads_exact_card_when_other_seller_list_is_empty(monkeypatch) -> None:
-    FakeClient.result = {
-        "ok": True,
-        "attempt": {"status_code": 200, "blocked": False},
-        "product_id": "123456789",
-        "other_offer_count": 0,
-        "other_offers": [],
-        "cheaper_price_kzt": None,
-        "cheaper_offer": None,
-    }
-    FakeClient.page_result = {
-        "ok": True,
-        "attempt": {"status_code": 200, "blocked": False},
-        "product_id": "123456789",
-        "price_kzt": 6377,
-        "price_text": "6 377 ₸",
-        "price_source": "webPrice-123456789.finalPrice",
-        "delivery_days": 4,
-        "delivery_text": "Доставим послезавтра",
-        "card": {},
-    }
-    monkeypatch.setattr(adapter_module, "OzonSessionHttpClient", FakeClient)
-    offer = asyncio.run(OzonSessionHttpAdapter(FakeResolver()).fetch(_request()))
-    assert offer.price == 6377
-    assert offer.available is True
-    assert offer.stock is None
-    assert offer.delivery_days == 4
-    assert offer.raw_metadata["product_page_fallback"] is True
-    assert offer.raw_metadata["source"] == "product_page.webPrice-123456789.finalPrice"
+def test_monitor_accepts_the_composer_response_for_the_pinned_card(client):
+    response = "https://www.ozon.kz/page/json/v2?" + urlencode({"url": "/product/pinned-123456789/"})
+    client._do = lambda *args, **kwargs: _attempt("9 999 ₸", final_url=response)
+    assert _read().price == 9999
 
 
-def test_session_adapter_never_treats_empty_modal_and_unpriced_page_as_unavailable(monkeypatch) -> None:
-    FakeClient.result = {
-        "ok": True,
-        "attempt": {"status_code": 200, "blocked": False},
-        "product_id": "123456789",
-        "other_offer_count": 0,
-        "other_offers": [],
-        "cheaper_price_kzt": None,
-        "cheaper_offer": None,
-    }
-    FakeClient.page_result = {
-        "ok": False,
-        "attempt": {"status_code": 200, "blocked": False},
-        "product_id": "123456789",
-        "price_kzt": None,
-    }
-    monkeypatch.setattr(adapter_module, "OzonSessionHttpClient", FakeClient)
-
-    with pytest.raises(AdapterParseError, match="incomplete product response"):
-        asyncio.run(OzonSessionHttpAdapter(FakeResolver()).fetch(_request()))
+def test_monitor_uses_main_price_when_ozon_has_an_internal_widget_id(client):
+    attempt = _attempt()
+    widget = {"price": "12 865 ₸", "oldPrice": "37 963 ₸"}
+    attempt["payload"]["widgetStates"] = {"webPrice-999999999-default-1": widget}
+    client._do = lambda *args, **kwargs: attempt
+    assert _read().price == 12865
 
 
-def test_session_adapter_classifies_blocked_response(monkeypatch) -> None:
-    FakeClient.result = {"ok": False, "attempt": {"status_code": 403, "blocked": True}}
-    monkeypatch.setattr(adapter_module, "OzonSessionHttpClient", FakeClient)
+def test_monitor_rejects_a_redirect_that_drops_the_pinned_seller(client):
+    client._do = lambda *args, **kwargs: _attempt()
+    request = AdapterRequest(17, URL + "?seller=42", "123456789")
+    with pytest.raises(AdapterParseError):
+        asyncio.run(OzonSessionHttpAdapter(FakeResolver()).fetch(request))
+
+
+def test_monitor_cannot_use_missing_price_as_stock_or_fall_back_to_a_different_card(client):
+    client._do = lambda *args, **kwargs: _attempt(price=None)
+    with pytest.raises(AdapterParseError):
+        _read()
+
+
+def test_session_adapter_classifies_blocked_response(client):
+    client._do = lambda *args, **kwargs: {"status_code": 403, "blocked": True}
     with pytest.raises(AdapterBlockedError):
-        asyncio.run(OzonSessionHttpAdapter(FakeResolver()).fetch(_request()))
+        _read()

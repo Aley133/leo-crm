@@ -7,6 +7,7 @@ from decimal import Decimal
 from typing import Any, Callable
 from urllib.parse import urlparse
 
+from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION, ozon_product_id
 from backend.app.supplier_adapters.base import AccessStrategy, AdapterRequest, NormalizedOffer
 from backend.app.supplier_adapters.errors import (
     AdapterAuthRequiredError,
@@ -25,7 +26,7 @@ from .session_client import OzonSessionHttpClient
 class OzonSessionHttpAdapter:
     """Fast Ozon adapter backed by the lab's accepted HTTP session."""
 
-    code = "ozon-http-session-v1"
+    code = OZON_EXACT_CARD_VERSION
     access_strategy = AccessStrategy.DIRECT_HTTP
 
     def __init__(self, resolver: OzonSessionResolver | None = None) -> None:
@@ -39,7 +40,7 @@ class OzonSessionHttpAdapter:
         self._validate_url(request.url)
         try:
             async with self._request_gate:
-                result = await asyncio.to_thread(self._fetch_sync, request.url, request.external_id)
+                result = await asyncio.to_thread(self._fetch_sync, request.url)
         except OzonSessionUnavailableError as exc:
             raise AdapterAuthRequiredError(str(exc)) from exc
         except TimeoutError as exc:
@@ -70,102 +71,52 @@ class OzonSessionHttpAdapter:
         if not result.get("ok"):
             raise AdapterParseError("Ozon returned an incomplete product response", http_status=200)
 
-        offer: dict[str, Any] = result.get("cheaper_offer") or {}
-        price = result.get("cheaper_price_kzt")
-        if not isinstance(price, int) or isinstance(price, bool) or price <= 0:
-            raise AdapterParseError("Ozon returned no confirmed KZT seller price", http_status=200)
+        card = result.get("card") or {}
+        sku = ozon_product_id(request.url)
+        price = result.get("price_kzt")
+        source = result.get("price_source")
+        if (
+            result.get("product_id") != sku
+            or not isinstance(source, str)
+            or not source.lower().startswith("webprice")
+            or not isinstance(price, int)
+            or isinstance(price, bool)
+            or price <= 0
+        ):
+            raise AdapterParseError("Ozon returned no confirmed KZT price for the exact card", http_status=200)
 
+        seller_name = str(card.get("seller_name") or "").strip() or None
         return NormalizedOffer(
             supplier_product_id=request.supplier_product_id,
             price=Decimal(price),
             old_price=None,
             available=True,
             stock=None,
-            delivery_days=offer.get("delivery_days") if isinstance(offer.get("delivery_days"), int) else None,
-            seller=(str(offer.get("seller_name") or "").strip() or None),
+            delivery_days=result.get("delivery_days"),
+            seller=seller_name,
             adapter_schema_version=self.code,
             observed_at=datetime.now(UTC),
             currency="KZT",
             raw_metadata={
                 "execution_surface": "local_http_agent",
-                "source": result.get("price_source") or "otherOffersFromSellers.webSellerList",
-                "offer_count": int(result.get("other_offer_count") or 0),
-                "offer_sku": offer.get("offer_sku"),
-                "offer_product_url": offer.get("product_url"),
-                "seller_id": offer.get("seller_id"),
-                "product_id": result.get("product_id"),
-                "product_page_fallback": bool(result.get("product_page_fallback")),
+                "source": f"product_page.{source}",
+                "offer_sku": sku,
+                "offer_product_url": request.url,
+                "seller_id": card.get("seller_id"),
+                "seller_name": seller_name,
+                "product_id": sku,
                 "read_only": True,
                 "browser_used": False,
             },
         )
 
-    def _fetch_sync(self, url: str, external_id: str) -> dict[str, Any]:
-        del external_id  # product id in the canonical URL is authoritative
-        profile = self.resolver.resolve()
-        client = OzonSessionHttpClient(profile)
+    def _fetch_sync(self, url: str) -> dict[str, Any]:
+        sku = ozon_product_id(url)
+        if sku is None:
+            raise AdapterParseError("Ozon monitoring requires a direct product card URL")
+        client = OzonSessionHttpClient(self.resolver.resolve())
         try:
-            modal = self._with_retries(lambda: client.product_price_hints(url))
-            modal_attempt = modal.get("attempt") or {}
-            modal_status = int(modal_attempt.get("status_code") or 0)
-            modal_price = modal.get("cheaper_price_kzt")
-            if (
-                modal_status != 200
-                or modal_attempt.get("blocked")
-                or (isinstance(modal_price, int) and not isinstance(modal_price, bool) and modal_price > 0)
-            ):
-                modal.setdefault("price_source", "otherOffersFromSellers.webSellerList")
-                return modal
-
-            # An empty "Другие предложения" modal only means that there are no
-            # alternative sellers.  The currently selected seller can still be
-            # live on the exact product card, so zero modal rows must never be
-            # persisted as stock=0.  Read the card itself and only accept its
-            # explicit KZT webPrice as the fallback.
-            page = self._with_retries(
-                lambda: client.product_page_price(url, product_id=modal.get("product_id"))
-            )
-            page_attempt = page.get("attempt") or {}
-            page_price = page.get("price_kzt")
-            if (
-                page.get("ok")
-                and isinstance(page_price, int)
-                and not isinstance(page_price, bool)
-                and page_price > 0
-            ):
-                card = page.get("card") if isinstance(page.get("card"), dict) else {}
-                return {
-                    "ok": True,
-                    "attempt": page_attempt,
-                    "product_id": page.get("product_id") or modal.get("product_id"),
-                    "cheaper_price_kzt": page_price,
-                    "cheaper_price_text": page.get("price_text"),
-                    "cheaper_offer": {
-                        "offer_sku": page.get("product_id") or modal.get("product_id"),
-                        "product_url": url,
-                        "seller_name": card.get("seller_name") or "Ozon",
-                        "delivery_days": page.get("delivery_days"),
-                        "delivery_text": page.get("delivery_text"),
-                        "delivery_date": page.get("delivery_date"),
-                    },
-                    "other_offer_count": int(modal.get("other_offer_count") or 0),
-                    "other_offers": list(modal.get("other_offers") or []),
-                    "price_source": f"product_page.{page.get('price_source') or 'webPrice'}",
-                    "product_page_fallback": True,
-                    "modal_attempt": modal_attempt,
-                    "read_only": True,
-                }
-
-            # Prefer the page attempt for typed HTTP/block errors.  A healthy
-            # 200 without an explicit price is a parse failure; the ingestion
-            # layer keeps the last valid price and availability unchanged.
-            return {
-                **modal,
-                "ok": False,
-                "attempt": page_attempt or modal_attempt,
-                "product_page_attempt": page_attempt,
-                "product_page_fallback": True,
-            }
+            return self._with_retries(lambda: client.product_page_price(url, sku, exact_monitor_card=True))
         finally:
             client.close()
 

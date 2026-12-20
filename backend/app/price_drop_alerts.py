@@ -1,16 +1,15 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
-import json
 from datetime import UTC
 from decimal import Decimal, ROUND_HALF_UP
 from statistics import median
-from urllib.parse import urlparse
 
 from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from .models import OutboxEvent, Product
+from .ozon_monitor_offer import OZON_EXACT_CARD_VERSION, ozon_exact_offer_identity
 from .monitoring import (
     MonitorAttempt,
     MonitorTarget,
@@ -39,14 +38,16 @@ def _historical_prices(
     session: Session,
     *,
     observation: SupplierOfferObservation,
+    source_url: str,
+    exact_identity: tuple[str, str] | None = None,
 ) -> list[Decimal]:
     currency_filter = (
         SupplierOfferObservation.currency.is_(None)
         if observation.currency is None
         else SupplierOfferObservation.currency == observation.currency
     )
-    rows = session.scalars(
-        select(SupplierOfferObservation.price)
+    stmt = (
+        select(SupplierOfferObservation.price, SupplierOfferObservation.raw_metadata)
         .where(
             SupplierOfferObservation.supplier_product_id == observation.supplier_product_id,
             SupplierOfferObservation.id != observation.id,
@@ -64,8 +65,15 @@ def _historical_prices(
             SupplierOfferObservation.id.desc(),
         )
         .limit(PRICE_BASELINE_WINDOW)
-    ).all()
-    return [Decimal(str(price)) for price in rows if price is not None]
+    )
+    if exact_identity is not None:
+        stmt = stmt.where(SupplierOfferObservation.adapter_schema_version == OZON_EXACT_CARD_VERSION)
+    prices = []
+    for price, metadata in session.execute(stmt):
+        if exact_identity is not None and ozon_exact_offer_identity(metadata, source_url) != exact_identity:
+            break
+        prices.append(Decimal(str(price)))
+    return prices
 
 
 def _alert_context(
@@ -123,25 +131,6 @@ def _alert_context(
     }
 
 
-def _offer_url(observation: SupplierOfferObservation, source_url: str, supplier_code: str) -> str:
-    """Link to the seller whose price was measured, including older agents."""
-    try:
-        metadata = json.loads(observation.raw_metadata or "{}")
-    except (ValueError, TypeError):
-        metadata = {}
-    if not isinstance(metadata, dict):
-        metadata = {}
-    if supplier_code == "ozon":
-        candidate = str(metadata.get("offer_product_url") or "")
-        parsed = urlparse(candidate)
-        if parsed.scheme == "https" and parsed.hostname in {"ozon.kz", "www.ozon.kz", "ozon.ru", "www.ozon.ru"} and parsed.path.startswith("/product/"):
-            return candidate
-        sku = str(metadata.get("offer_sku") or "")
-        if sku.isascii() and sku.isdigit():
-            return f"https://www.ozon.kz/product/{sku}/"
-    return source_url
-
-
 def enqueue_price_drop_alert(
     session: Session,
     *,
@@ -173,7 +162,15 @@ def enqueue_price_drop_alert(
         else DEFAULT_PRICE_DROP_THRESHOLD_PERCENT
     )
 
-    prices = _historical_prices(session, observation=observation)
+    source_url = str(context["supplier_source_url"])
+    exact_identity = None
+    if str(context["supplier_code"]).casefold() == "ozon":
+        if observation.adapter_schema_version != OZON_EXACT_CARD_VERSION or observation.currency != "KZT":
+            return None
+        exact_identity = ozon_exact_offer_identity(observation.raw_metadata, source_url)
+        if exact_identity is None:
+            return None
+    prices = _historical_prices(session, observation=observation, source_url=source_url, exact_identity=exact_identity)
     if not prices:
         return None
 
@@ -206,7 +203,7 @@ def enqueue_price_drop_alert(
             f"observation:{observation.id}"
         ),
         payload_json={
-            "version": 3,
+            "version": 4 if exact_identity is not None else 3,
             "supplier_product_id": observation.supplier_product_id,
             "observation_id": observation.id,
             "baseline_price": f"{baseline_price:.2f}",
@@ -217,9 +214,7 @@ def enqueue_price_drop_alert(
             "baseline_sample_size": len(prices),
             "observed_at": observation.observed_at.isoformat(),
             **context,
-            "supplier_product_url": _offer_url(
-                observation, str(context["supplier_product_url"]), str(context["supplier_code"]),
-            ),
+            **({"ozon_offer_identity": list(exact_identity)} if exact_identity is not None else {}),
             "supplier_seller": observation.seller,
             "delivery_days": observation.delivery_days,
         },

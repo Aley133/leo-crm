@@ -7,6 +7,7 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from backend.app.offer_contracts import offer_fingerprint
+from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION, ozon_exact_offer_identity
 
 
 class AccessStrategy(StrEnum):
@@ -70,6 +71,11 @@ class NormalizedOffer:
 
     @property
     def fingerprint(self) -> str:
+        identity = None
+        if self.adapter_schema_version == OZON_EXACT_CARD_VERSION:
+            identity = ozon_exact_offer_identity(
+                self.raw_metadata, str(self.raw_metadata.get("offer_product_url") or ""),
+            )
         return offer_fingerprint(
             supplier_product_id=self.supplier_product_id,
             price=self.price,
@@ -79,6 +85,7 @@ class NormalizedOffer:
             seller=self.seller,
             adapter_schema_version=self.adapter_schema_version,
             currency=self.currency,
+            offer_identity=identity,
         )
 
 

@@ -15,6 +15,7 @@ def offer_fingerprint(
     seller: str | None,
     adapter_schema_version: str,
     currency: str | None = None,
+    offer_identity: tuple[str, str] | None = None,
 ) -> str:
     """Return a stable SHA-256 fingerprint from normalized business facts.
 
@@ -31,5 +32,7 @@ def offer_fingerprint(
         "seller": " ".join((seller or "").split()).casefold() or None,
         "adapter_schema_version": adapter_schema_version,
     }
+    if offer_identity is not None:
+        payload["offer_identity"] = offer_identity
     encoded = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     return hashlib.sha256(encoded.encode("utf-8")).hexdigest()

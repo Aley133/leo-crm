@@ -3,6 +3,7 @@ import asyncio
 import pytest
 
 from backend.app.monitoring_api import _runtime_registry
+from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION
 from backend.app.supplier_adapters.base import AdapterRequest
 from backend.app.supplier_adapters.errors import AdapterBlockedError
 from backend.app.supplier_adapters.ozon_browser_access import OzonBrowserAccessAdapter
@@ -40,10 +41,10 @@ def test_ozon_challenge_shell_is_blocked_not_parse_error() -> None:
     assert "challenge=challenge" in message
 
 
-def test_runtime_registry_uses_scoped_semantic_delivery_adapter() -> None:
+def test_runtime_registry_uses_exact_card_monitoring_adapter() -> None:
     registry = _runtime_registry()
     adapter = registry.get("ozon")
-    assert adapter.code == "ozon-http-session-v1"
+    assert adapter.code == OZON_EXACT_CARD_VERSION
 
 
 def test_ozon_semantic_delivery_is_authoritative_and_observable() -> None:

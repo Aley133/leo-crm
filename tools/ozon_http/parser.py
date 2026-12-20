@@ -974,6 +974,19 @@ def parse_search(
     return {"items": rows, "widget_keys": widget_keys, "parser": "widgetStates"}
 
 
+def _main_offer_price(widget: dict[str, Any], expected_currency: str | None) -> dict[str, Any]:
+    for key in ("finalPrice", "currentPrice", "primaryPrice", "mainPrice", "salePrice", "price", "priceValue"):
+        value = widget.get(key)
+        fields = value if isinstance(value, dict) else {key: value, "currencyCode": widget.get("currencyCode")}
+        candidate = _price(fields, expected_currency=expected_currency)
+        context = f"{candidate.get('source') or ''} {candidate.get('text') or ''}".lower()
+        if (candidate.get("value") and not any(mark in context for mark in (
+            *SECONDARY_MARKERS, *INSTALLMENT_MARKERS, "cheaper", "alternate", "otheroffer", "дешевле",
+        ))):
+            return candidate
+    return {}
+
+
 def parse_product_page(
     payload: dict[str, Any],
     base: str = "https://www.ozon.kz",
@@ -981,6 +994,7 @@ def parse_product_page(
     *,
     today: date | None = None,
     expected_product_id: str | None = None,
+    exact_monitor_card: bool = False,
 ) -> dict[str, Any]:
     """Read the displayed price from an exact Ozon product-page payload.
 
@@ -1015,8 +1029,16 @@ def parse_product_page(
         # widgets also contain "price" but belong to other products.
         if not key_lower.startswith("webprice"):
             continue
+        if exact_monitor_card and not re.match(r"^webprice(?:v2)?(?:-|$)", key_lower):
+            continue
         scope = decoded if isinstance(decoded, dict) else {"items": decoded}
-        price = _price(scope, expected_currency=expected_currency)
+        if exact_monitor_card:
+            explicit_sku = scope.get("sku") or scope.get("skuId")
+            if explicit_sku and str(explicit_sku) != expected_product_id:
+                continue
+            price = _main_offer_price(scope, expected_currency)
+        else:
+            price = _price(scope, expected_currency=expected_currency)
         amount = price.get("value")
         currency = price.get("currency_code")
         price_context = f"{price.get('source') or ''} {price.get('text') or ''}".lower()
@@ -1027,8 +1049,20 @@ def parse_product_page(
         candidates.append({
             **price,
             "widget_key": str(key),
+            "widget": scope,
+            "expected_widget": bool(expected_product_id and re.match(
+                rf"^webprice(?:v2)?-{re.escape(expected_product_id)}(?:-|$)", key_lower,
+            )),
             "rank": 200.0 + float(price.get("score") or 0) - (order * 0.001),
         })
+
+    if exact_monitor_card:
+        matching = [row for row in candidates if row["expected_widget"]]
+        widgets_point_to_requested = any(re.match(
+            rf"^webprice(?:v2)?-{re.escape(expected_product_id or '')}(?:-|$)", key.lower(),
+        ) for key, _ in page_states)
+        if widgets_point_to_requested or len(candidates) > 1:
+            candidates = matching if len(matching) == 1 else []
 
     if not candidates:
         return {
@@ -1042,6 +1076,9 @@ def parse_product_page(
 
     candidates.sort(key=lambda row: row["rank"], reverse=True)
     best = candidates[0]
+    seller_fields = best["widget"]
+    seller = seller_fields.get("seller")
+    seller = seller if isinstance(seller, dict) else {}
     combined = {key: value for key, value in page_states}
     heading_states = {
         key: value
@@ -1078,5 +1115,7 @@ def parse_product_page(
         "image_urls": images,
         "rating": rating,
         "reviews": reviews,
+        "seller_id": seller_fields.get("sellerId") or seller.get("id"),
+        "seller_name": seller_fields.get("sellerName") or seller.get("name"),
         "base": base,
     }
