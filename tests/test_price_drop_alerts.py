@@ -8,12 +8,14 @@ from sqlalchemy.orm import Session
 
 from backend.app.models import OutboxEvent, Product
 from backend.app.monitoring import MonitorStatus, MonitorTarget
+from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION
 from backend.app.observation_engine import record_successful_observation
 from backend.app.price_drop_alerts import PRICE_DROP_EVENT_TYPE
 from backend.app.supplier_adapters.base import NormalizedOffer
 from backend.app.suppliers import ProductBinding, Supplier, SupplierProduct
 
 
+CARD_URL = "https://www.ozon.kz/product/price-drop-123456789/"
 STARTED_AT = datetime(2026, 7, 29, 10, 0, tzinfo=UTC)
 
 
@@ -37,7 +39,7 @@ def _seed_target(
         supplier_id=supplier.id,
         external_id="OZON-DROP-001",
         title="Выгодный товар на Ozon",
-        url="https://www.ozon.ru/product/price-drop-001/",
+        url=CARD_URL,
     )
     session.add(supplier_product)
     session.flush()
@@ -73,6 +75,10 @@ def _record(
     available: bool | None = True,
     stock: int | None = 5,
     delivery_days: int = 2,
+    seller_id: str = "1",
+    adapter_version: str = OZON_EXACT_CARD_VERSION,
+    source: str = "product_page.webPrice-123456789.finalPrice",
+    offer_url: str = CARD_URL,
 ) -> None:
     observed_at = STARTED_AT + timedelta(minutes=minute)
     record_successful_observation(
@@ -92,7 +98,9 @@ def _record(
             stock=stock,
             delivery_days=delivery_days,
             seller="Ozon",
-            adapter_schema_version="ozon-browser-structured-v4",
+            adapter_schema_version=adapter_version,
+            raw_metadata={"source": source, "offer_sku": "123456789",
+                          "offer_product_url": offer_url, "seller_id": seller_id},
             observed_at=observed_at,
         ),
     )
@@ -130,7 +138,7 @@ def test_six_price_baseline_detects_a_sudden_ozon_drop(db_session: Session) -> N
     alerts = _alerts(db_session)
     assert len(alerts) == 1
     assert alerts[0].payload_json == {
-        "version": 3,
+        "version": 4,
         "supplier_product_id": supplier_product.id,
         "observation_id": alerts[0].payload_json["observation_id"],
         "baseline_price": "3050.00",
@@ -147,11 +155,12 @@ def test_six_price_baseline_detects_a_sudden_ozon_drop(db_session: Session) -> N
         "supplier_code": "ozon",
         "supplier_name": "Ozon",
         "supplier_product_title": "Выгодный товар на Ozon",
-        "supplier_product_url": "https://www.ozon.ru/product/price-drop-001/",
+        "supplier_product_url": CARD_URL,
         "binding_id": alerts[0].payload_json["binding_id"],
-        "supplier_source_url": "https://www.ozon.ru/product/price-drop-001/",
+        "supplier_source_url": CARD_URL,
         "price_checked_at": (STARTED_AT + timedelta(minutes=6, seconds=2)).isoformat(),
         "supplier_seller": "Ozon",
+        "ozon_offer_identity": ["123456789", "id:1"],
         "delivery_days": 2,
     }
     assert alerts[0].workspace_id == 1
@@ -350,13 +359,34 @@ def test_unavailable_or_zero_stock_offer_does_not_alert(db_session: Session) -> 
     assert _alerts(db_session) == []
 
 
-def test_alert_links_to_the_selected_ozon_seller_not_the_original_card():
-    from backend.app.monitoring import SupplierOfferObservation
-    from backend.app.price_drop_alerts import _offer_url
+def test_pinned_card_price_alert_ignores_cheaper_offers_and_legacy_baselines(db_session):
+    target, supplier_product = _seed_target(db_session, threshold_percent=20)
+    common = {"target": target, "supplier_product": supplier_product}
+    _record(db_session, **common, price="37963", minute=0,
+            adapter_version="ozon-http-session-v1", source="otherOffersFromSellers.webSellerList")
+    _record(db_session, **common, price="12865", minute=1)
+    _record(db_session, **common, price="5886", minute=2,
+            adapter_version="ozon-http-session-v1", source="otherOffersFromSellers.webSellerList",
+            offer_url="https://www.ozon.kz/product/other-987654321/")
+    assert _alerts(db_session) == []
 
-    observation = SupplierOfferObservation(raw_metadata='{"source":"otherOffersFromSellers.webSellerList","offer_sku":"5848662944"}')
-    assert _offer_url(observation, 'https://ozon.kz/product/1471197969/', 'ozon') == 'https://www.ozon.kz/product/5848662944/'
-    observation.raw_metadata = '{"offer_product_url":"https://www.ozon.kz/product/selected-123/?seller=9","offer_sku":"123"}'
-    assert _offer_url(observation, 'https://ozon.kz/product/old-456/', 'ozon') == 'https://www.ozon.kz/product/selected-123/?seller=9'
-    observation.raw_metadata = '{"offer_product_url":"https://evil.test/","offer_sku":"not-a-sku"}'
-    assert _offer_url(observation, 'https://ozon.kz/product/old-456/', 'ozon') == 'https://ozon.kz/product/old-456/'
+    _record(db_session, **common, price="9999", minute=3)
+    event, = _alerts(db_session)
+    assert event.payload_json["baseline_price"] == "12865.00"
+    assert event.payload_json["current_price"] == "9999.00"
+    assert event.payload_json["drop_percent"] == "22.3"
+    assert event.payload_json["supplier_product_url"] == CARD_URL
+    assert event.payload_json["ozon_offer_identity"] == ["123456789", "id:1"]
+
+
+def test_switching_seller_does_not_compare_two_offers_on_the_pinned_card(db_session):
+    target, supplier_product = _seed_target(db_session, threshold_percent=10)
+    common = {"target": target, "supplier_product": supplier_product}
+    _record(db_session, **common, price="12865", minute=0)
+    _record(db_session, **common, price="5886", minute=1, seller_id="2")
+    assert _alerts(db_session) == []
+
+    _record(db_session, **common, price="4900", minute=2, seller_id="2")
+    event, = _alerts(db_session)
+    assert event.payload_json["baseline_price"] == "5886.00"
+    assert event.payload_json["ozon_offer_identity"] == ["123456789", "id:2"]

@@ -4,6 +4,8 @@ import json
 import time
 from typing import Any
 
+from backend.app.ozon_monitor_offer import same_ozon_product_route
+
 from .config import Config, ROOT
 from .parser import (
     cheaper_price_hint,
@@ -171,7 +173,9 @@ class OzonSessionHttpClient:
             "read_only": True,
         }
 
-    def product_page_price(self, product_url: str, product_id: str | int | None = None) -> dict[str, Any]:
+    def product_page_price(
+        self, product_url: str, product_id: str | int | None = None, *, exact_monitor_card: bool = False,
+    ) -> dict[str, Any]:
         """Read the exact card's displayed KZT price through the saved HTTP session."""
 
         pid = self._product_id(product_url, product_id)
@@ -181,14 +185,18 @@ class OzonSessionHttpClient:
         )
         payload = raw.pop("payload", None)
         raw.pop("parsed", None)
+        matching_card = not exact_monitor_card or same_ozon_product_route(
+            product_url, str(raw.get("final_url") or ""),
+        )
         card = (
             parse_product_page(
                 payload,
                 base=self.profile.origin,
                 expected_currency=self.config.expected_currency,
                 expected_product_id=pid,
+                exact_monitor_card=exact_monitor_card,
             )
-            if isinstance(payload, dict)
+            if matching_card and isinstance(payload, dict)
             else {}
         )
         price = card.get("price_kzt")

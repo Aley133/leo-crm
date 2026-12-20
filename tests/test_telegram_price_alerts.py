@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from datetime import UTC, datetime, timedelta
 from uuid import uuid4
 
@@ -11,8 +12,9 @@ from sqlalchemy.pool import StaticPool
 
 from backend.app.db import Base
 from backend.app.models import OutboxEvent, Product
-from backend.app.monitoring import MonitorTarget, SupplierOfferState
+from backend.app.monitoring import MonitorTarget, SupplierOfferObservation, SupplierOfferState
 from backend.app.suppliers import ProductBinding, Supplier, SupplierProduct
+from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION
 from backend.app.price_drop_alerts import PRICE_DROP_EVENT_TYPE
 from backend.app.telegram_price_alerts import (
     PRICE_ALERT_RUNTIME_STATUS,
@@ -30,7 +32,8 @@ from backend.app.telegram_price_alerts import (
 
 def _payload() -> dict[str, object]:
     return {
-        "version": 3,
+        "version": 4,
+        "ozon_offer_identity": ["123", "id:42"],
         "price_checked_at": (datetime.now(UTC) - timedelta(minutes=6)).isoformat(),
         "supplier_source_url": "https://www.ozon.ru/product/123/?from=crm&price=low",
         "supplier_seller": "CSCPharma",
@@ -68,8 +71,15 @@ def _seed_live_offer(session):
     session.add(binding)
     session.flush()
     target = MonitorTarget(product_binding_id=9, status="active", interval_seconds=300, next_check_at=now)
-    state = SupplierOfferState(supplier_product_id=7, price=1000, currency="KZT", available=True, seller="CSCPharma", delivery_days=6, fingerprint="a" * 64, adapter_schema_version="ozon-http-session-v1", observed_at=now - timedelta(minutes=6), last_checked_at=now - timedelta(seconds=10))
-    session.add_all([target, state])
+    state = SupplierOfferState(supplier_product_id=7, price=1000, currency="KZT", available=True, seller="CSCPharma", delivery_days=6, fingerprint="a" * 64, adapter_schema_version=OZON_EXACT_CARD_VERSION, observed_at=now - timedelta(minutes=6), last_checked_at=now - timedelta(seconds=10))
+    observation = SupplierOfferObservation(
+        id=42, supplier_product_id=7, price=1000, currency="KZT", available=True,
+        seller="CSCPharma", fingerprint=state.fingerprint, adapter_schema_version=OZON_EXACT_CARD_VERSION,
+        observed_at=state.observed_at,
+        raw_metadata=json.dumps({"source": "product_page.webPrice-123.finalPrice", "offer_sku": "123",
+                                 "offer_product_url": source.url, "seller_id": "42"}),
+    )
+    session.add_all([target, state, observation])
     session.flush()
     return binding, target, source, state
 
@@ -397,6 +407,24 @@ def test_confirmation_rejects_a_changed_seller_even_at_the_same_price(db_session
     assert _confirmed_offer(db_session, _payload(), now=datetime.now(UTC))[0] == 'suppressed'
 
 
+def test_confirmation_rejects_legacy_observation_and_a_different_exact_seller(db_session):
+    _, _, _, state = _seed_live_offer(db_session)
+    payload = _payload()
+    now = datetime.now(UTC)
+    state.adapter_schema_version = "ozon-http-session-v1"
+    db_session.flush()
+    assert _confirmed_offer(db_session, payload, now=now) == (
+        "suppressed", "Ozon price came from an unverified offer",
+    )
+
+    state.adapter_schema_version = OZON_EXACT_CARD_VERSION
+    payload["ozon_offer_identity"] = ["123", "id:999"]
+    db_session.flush()
+    assert _confirmed_offer(db_session, payload, now=now) == (
+        "suppressed", "Ozon card or seller changed before confirmation",
+    )
+
+
 def test_confirmation_rejects_removed_or_replaced_sources(db_session):
     binding, target, source, _ = _seed_live_offer(db_session)
     binding.status = 'disabled'
@@ -414,7 +442,7 @@ def test_confirmation_rejects_expired_and_unverified_legacy_alerts(db_session):
     payload = _payload()
     payload['price_checked_at'] = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     assert _confirmed_offer(db_session, payload, now=datetime.now(UTC)) == ('suppressed', 'price alert expired')
-    payload['version'] = 2
+    payload['version'] = 3
     assert _confirmed_offer(db_session, payload, now=datetime.now(UTC)) == ('suppressed', 'unverified legacy price alert')
 
 
