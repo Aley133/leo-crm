@@ -11,7 +11,9 @@ from .parser import (
     cheaper_price_hint,
     parse_other_seller_offers,
     parse_product_html_delivery,
+    parse_product_html_unavailability,
     parse_product_page,
+    parse_product_page_unavailability,
     parse_search,
 )
 from .session_profile import CurlProfile
@@ -44,7 +46,9 @@ class OzonSessionHttpClient:
         low = text_head.lower()
         return resp.status_code in {401, 403, 429} or "captcha" in low or "incidentid" in low or "supporturl" in low
 
-    def _do(self, url: str, headers: dict[str, str] | None = None) -> dict[str, Any]:
+    def _do(
+        self, url: str, headers: dict[str, str] | None = None, *, inspect_product_html: bool = False,
+    ) -> dict[str, Any]:
         started = time.perf_counter()
         resp = self.session.get(
             url,
@@ -80,6 +84,10 @@ class OzonSessionHttpClient:
         }
         if resp.status_code != 200:
             result["body_preview"] = head.replace("\n", " ")[:300]
+            return result
+        if inspect_product_html:
+            if not result["blocked"] and result["content_type"].startswith("text/html"):
+                result["unavailability"] = parse_product_html_unavailability(text)
             return result
         try:
             payload = resp.json()
@@ -200,18 +208,29 @@ class OzonSessionHttpClient:
             else {}
         )
         price = card.get("price_kzt")
+        has_price = isinstance(price, int) and not isinstance(price, bool) and price > 0
+        valid_response = raw.get("status_code") == 200 and not raw.get("blocked")
+        outcome = None
+        if exact_monitor_card and valid_response and not has_price:
+            if not matching_card:
+                outcome = "route_changed"
+            else:
+                outcome = (
+                    parse_product_page_unavailability(payload, pid)
+                    if isinstance(payload, dict)
+                    else None
+                )
+                if outcome is None:
+                    outcome = self._product_html_unavailability(product_url)
+                if outcome is None:
+                    outcome = "no_purchase_price" if isinstance(payload, dict) else "no_page_json"
         return {
-            "ok": bool(
-                raw.get("status_code") == 200
-                and not raw.get("blocked")
-                and isinstance(price, int)
-                and not isinstance(price, bool)
-                and price > 0
-            ),
+            "ok": bool(valid_response and has_price),
             "attempt": raw,
             "product_id": pid,
             "card": card,
-            "price_kzt": price if isinstance(price, int) and not isinstance(price, bool) and price > 0 else None,
+            "card_outcome": outcome,
+            "price_kzt": price if has_price else None,
             "price_text": card.get("price_text"),
             "price_source": card.get("price_source"),
             "delivery_text": card.get("delivery_text"),
@@ -219,6 +238,21 @@ class OzonSessionHttpClient:
             "delivery_days": card.get("delivery_days"),
             "read_only": True,
         }
+
+    def _product_html_unavailability(self, product_url: str) -> str | None:
+        # The composer can omit the storefront's explicit error or stock message.
+        result = self._do(
+            product_url,
+            headers=self.profile.request_headers_for_page(product_url),
+            inspect_product_html=True,
+        )
+        if result.get("blocked") or not same_ozon_product_route(product_url, str(result.get("final_url") or "")):
+            return None
+        if result.get("status_code") == 404:
+            return "not_found"
+        if result.get("status_code") == 200:
+            return result.get("unavailability")
+        return None
 
     def product_page_delivery_html(self, product_url: str) -> dict[str, Any]:
         """Read the hydrated current-card delivery from direct product HTML.
