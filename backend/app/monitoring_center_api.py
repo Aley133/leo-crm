@@ -5,8 +5,8 @@ from urllib.parse import urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
 from pydantic import BaseModel
-from sqlalchemy import func, select
-from sqlalchemy.orm import Session
+from sqlalchemy import func, select, true
+from sqlalchemy.orm import Session, defer
 
 from .auth import require_service_token
 from .browser_agent_models import BrowserAgentJob, BrowserAgentJobStatus
@@ -15,6 +15,7 @@ from .lease_engine import utc_now
 from .models import Product
 from .monitoring import MonitorAttempt, MonitorTarget, SourceHealth
 from .suppliers import ProductBinding, Supplier, SupplierProduct
+from .workspace_context import current_workspace_id
 
 
 class MonitoringSummary(BaseModel):
@@ -23,9 +24,9 @@ class MonitoringSummary(BaseModel):
     targets_with_failures: int
     jobs_queued: int
     jobs_leased: int
-    jobs_failed: int
-    attempts_total: int
-    attempts_failed: int
+    jobs_failed: int | None = None
+    attempts_total: int | None = None
+    attempts_failed: int | None = None
     unhealthy_sources: int
 
 
@@ -179,6 +180,7 @@ def list_active_monitoring_runs(db: Session = Depends(get_db)) -> list[ActiveMon
             Supplier.code,
             Supplier.name,
         )
+        .options(defer(BrowserAgentJob.result_payload))
         .outerjoin(MonitorTarget, MonitorTarget.id == BrowserAgentJob.monitor_target_id)
         .outerjoin(ProductBinding, ProductBinding.id == MonitorTarget.product_binding_id)
         .outerjoin(Product, Product.id == ProductBinding.product_id)
@@ -222,28 +224,58 @@ def list_active_monitoring_runs(db: Session = Depends(get_db)) -> list[ActiveMon
     return sorted(result, key=lambda item: item.started_at, reverse=True)
 
 
-@router.get("/summary", response_model=MonitoringSummary)
-def get_monitoring_summary(db: Session = Depends(get_db)) -> MonitoringSummary:
-    targets_total = db.scalar(select(func.count()).select_from(MonitorTarget)) or 0
-    targets_active = db.scalar(select(func.count()).select_from(MonitorTarget).where(MonitorTarget.status == "active")) or 0
-    targets_with_failures = db.scalar(select(func.count()).select_from(MonitorTarget).where(MonitorTarget.consecutive_failures > 0)) or 0
-    jobs_queued = db.scalar(select(func.count()).select_from(BrowserAgentJob).where(BrowserAgentJob.status == BrowserAgentJobStatus.QUEUED.value)) or 0
-    jobs_leased = db.scalar(select(func.count()).select_from(BrowserAgentJob).where(BrowserAgentJob.status == BrowserAgentJobStatus.LEASED.value)) or 0
-    jobs_failed = db.scalar(select(func.count()).select_from(BrowserAgentJob).where(BrowserAgentJob.status == BrowserAgentJobStatus.FAILED.value)) or 0
-    attempts_total = db.scalar(select(func.count()).select_from(MonitorAttempt)) or 0
-    attempts_failed = db.scalar(select(func.count()).select_from(MonitorAttempt).where(MonitorAttempt.error_code.is_not(None))) or 0
-    unhealthy_sources = db.scalar(select(func.count()).select_from(SourceHealth).where(SourceHealth.status != "healthy")) or 0
-    return MonitoringSummary(
-        targets_total=targets_total,
-        targets_active=targets_active,
-        targets_with_failures=targets_with_failures,
-        jobs_queued=jobs_queued,
-        jobs_leased=jobs_leased,
-        jobs_failed=jobs_failed,
-        attempts_total=attempts_total,
-        attempts_failed=attempts_failed,
-        unhealthy_sources=unhealthy_sources,
+@router.get("/summary", response_model=MonitoringSummary, response_model_exclude_none=True)
+def get_monitoring_summary(
+    db: Session = Depends(get_db),
+    include_history: bool = True,
+) -> MonitoringSummary:
+    workspace_id = current_workspace_id()
+    targets = (
+        select(
+            func.count().label("targets_total"),
+            func.count().filter(MonitorTarget.status == "active").label("targets_active"),
+            func.count().filter(MonitorTarget.consecutive_failures > 0).label("targets_with_failures"),
+        )
+        .where(MonitorTarget.workspace_id == workspace_id)
+        .subquery()
     )
+    queued_status = BrowserAgentJobStatus.QUEUED.value
+    leased_status = BrowserAgentJobStatus.LEASED.value
+    job_statuses = [queued_status, leased_status]
+    job_columns = [
+        func.count().filter(BrowserAgentJob.status == queued_status).label("jobs_queued"),
+        func.count().filter(BrowserAgentJob.status == leased_status).label("jobs_leased"),
+    ]
+    if include_history:
+        failed_status = BrowserAgentJobStatus.FAILED.value
+        job_statuses.append(failed_status)
+        job_columns.append(func.count().filter(BrowserAgentJob.status == failed_status).label("jobs_failed"))
+    jobs = (
+        select(*job_columns)
+        .where(BrowserAgentJob.workspace_id == workspace_id, BrowserAgentJob.status.in_(job_statuses))
+        .subquery()
+    )
+    unhealthy_sources = (
+        select(func.count())
+        .where(SourceHealth.workspace_id == workspace_id, SourceHealth.status != "healthy")
+        .scalar_subquery()
+        .label("unhealthy_sources")
+    )
+    columns = [targets, jobs, unhealthy_sources]
+    counts = targets.join(jobs, true())
+    if include_history:
+        attempts = (
+            select(
+                func.count().label("attempts_total"),
+                func.count().filter(MonitorAttempt.error_code.is_not(None)).label("attempts_failed"),
+            )
+            .where(MonitorAttempt.workspace_id == workspace_id)
+            .subquery()
+        )
+        columns.append(attempts)
+        counts = counts.join(attempts, true())
+
+    return MonitoringSummary(**db.execute(select(*columns).select_from(counts)).mappings().one())
 
 
 @router.get("/jobs", response_model=list[MonitoringJobRow])
@@ -261,6 +293,7 @@ def list_monitoring_jobs(
             Supplier.code,
             Supplier.name,
         )
+        .options(defer(BrowserAgentJob.result_payload))
         .outerjoin(MonitorTarget, MonitorTarget.id == BrowserAgentJob.monitor_target_id)
         .outerjoin(ProductBinding, ProductBinding.id == MonitorTarget.product_binding_id)
         .outerjoin(Product, Product.id == ProductBinding.product_id)
