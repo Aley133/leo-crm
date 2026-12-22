@@ -83,7 +83,7 @@ _ORDER_SYNC_LOOP: asyncio.AbstractEventLoop | None = None
 
 
 def order_sync_lock() -> asyncio.Lock:
-    """Return the single-flight lock for all in-process Kaspi order work."""
+    """Serialize in-process operations that can update existing Kaspi orders."""
 
     global _ORDER_SYNC_LOCK, _ORDER_SYNC_LOOP
     loop = asyncio.get_running_loop()
@@ -203,6 +203,7 @@ async def _run_account_cycle(
     lookback_minutes: int | None,
     enrich_products: bool,
 ) -> dict[str, Any]:
+    catchup = mode == "fast" and (lookback_minutes or 0) > FAST_LOOKBACK_MINUTES
     with workspace_context(connection.workspace_id):
         raw_job_id = create_raw_job(
             days=days,
@@ -210,7 +211,8 @@ async def _run_account_cycle(
             marketplace_account_id=connection.account_id,
             workspace_id=connection.workspace_id,
             lookback_minutes=lookback_minutes,
-            states=FAST_ORDER_STATES if mode == "fast" else None,
+            states=FAST_ORDER_STATES if mode == "fast" and not catchup else None,
+            missing_orders_only=catchup,
         )
         await run_raw_job(
             raw_job_id,
@@ -412,6 +414,23 @@ async def run_poll_cycle(
     )
 
 
+async def _run_missing_order_catchup(status: dict[str, Any]) -> None:
+    try:
+        await run_poll_cycle(
+            days=1, mode="fast", lookback_minutes=CATCHUP_LOOKBACK_MINUTES,
+            enrich_products=False, status_store=status,
+        )
+    except asyncio.CancelledError:
+        status.update(status="cancelled", finished_at=datetime.now(UTC).isoformat())
+        raise
+    except Exception as exc:
+        status.update(
+            status="failed",
+            finished_at=datetime.now(UTC).isoformat(),
+            message=f"Kaspi catchup failed: {type(exc).__name__}",
+        )
+
+
 async def polling_loop(stop_event: asyncio.Event) -> None:
     if not polling_enabled():
         LAST_RUN["message"] = "Kaspi polling is disabled"
@@ -428,44 +447,48 @@ async def polling_loop(stop_event: asyncio.Event) -> None:
     cycle = 0
     last_catchup_attempt = None
     catchup_status: dict[str, Any] = {}
-    while not stop_event.is_set():
-        cycle_started = monotonic()
-        cycle += 1
-        LAST_RUN["cycle"] = cycle
-        try:
-            async with order_sync_lock():
-                # New orders always take priority, even after a failed catchup.
-                await run_poll_cycle(
-                    days=1, mode="fast", lookback_minutes=FAST_LOOKBACK_MINUTES,
-                    enrich_products=False,
-                )
-                catchup_due = (last_catchup_attempt is None
-                    or monotonic() - last_catchup_attempt >= CATCHUP_INTERVAL_SECONDS)
-                if (not stop_event.is_set() and catchup_due
-                        and LAST_RUN.get("status") == "completed"):
-                    # Throttle attempts, including failures, so an upstream
-                    # outage cannot turn every minute poll into a full-day scan.
-                    last_catchup_attempt = monotonic()
-                    LAST_RUN["catchup"] = catchup_status
+    catchup_task: asyncio.Task[None] | None = None
+    try:
+        while not stop_event.is_set():
+            cycle_started = monotonic()
+            cycle += 1
+            LAST_RUN["cycle"] = cycle
+            try:
+                async with order_sync_lock():
                     await run_poll_cycle(
-                        days=1, mode="fast", lookback_minutes=CATCHUP_LOOKBACK_MINUTES,
-                        enrich_products=False, status_store=catchup_status,
+                        days=1, mode="fast", lookback_minutes=FAST_LOOKBACK_MINUTES,
+                        enrich_products=False,
                     )
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            LAST_RUN.update(
-                {
-                    "status": "failed",
-                    "finished_at": datetime.now(UTC).isoformat(),
-                    "message": f"Kaspi polling failed: {type(exc).__name__}: {exc}",
-                }
-            )
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                LAST_RUN.update(
+                    status="failed",
+                    finished_at=datetime.now(UTC).isoformat(),
+                    message=f"Kaspi polling failed: {type(exc).__name__}: {exc}",
+                )
 
-        LAST_RUN["cycle_elapsed_seconds"] = round(monotonic() - cycle_started, 3)
-        # Fixed delay is intentional. A slow or timed-out Kaspi cycle must not
-        # immediately start another cycle and keep Render permanently busy.
-        await _wait_or_stop(stop_event, polling_interval_seconds())
+            catchup_due = (
+                last_catchup_attempt is None
+                or monotonic() - last_catchup_attempt >= CATCHUP_INTERVAL_SECONDS
+            )
+            if (
+                not stop_event.is_set()
+                and catchup_due
+                and LAST_RUN.get("status") == "completed"
+                and (catchup_task is None or catchup_task.done())
+            ):
+                last_catchup_attempt = monotonic()
+                LAST_RUN["catchup"] = catchup_status
+                catchup_task = asyncio.create_task(_run_missing_order_catchup(catchup_status))
+
+            LAST_RUN["cycle_elapsed_seconds"] = round(monotonic() - cycle_started, 3)
+            # Fixed delay avoids immediately repeating slow or timed-out cycles.
+            await _wait_or_stop(stop_event, polling_interval_seconds())
+    finally:
+        if catchup_task is not None and not catchup_task.done():
+            catchup_task.cancel()
+            await asyncio.gather(catchup_task, return_exceptions=True)
 
 
 async def run_enrichment_cycle() -> None:

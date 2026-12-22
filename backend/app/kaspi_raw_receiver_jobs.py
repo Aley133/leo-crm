@@ -8,6 +8,7 @@ from typing import Any
 
 import httpx
 from sqlalchemy import select
+from sqlalchemy.orm import Session
 
 from .db import SessionLocal
 from .inventory_service import allocate_order_line_fifo
@@ -47,7 +48,7 @@ def _prune_job_registry() -> None:
     terminal_ids = [
         job_id
         for job_id, job in JOBS.items()
-        if job.get("status") not in {"queued", "running", "enriching_products"}
+        if job.get("status") not in {"queued", "running", "saving_orders", "enriching_products"}
     ]
     while len(JOBS) >= JOB_HISTORY_LIMIT and terminal_ids:
         JOBS.pop(terminal_ids.pop(0), None)
@@ -61,7 +62,10 @@ def create_job(
     workspace_id: int | None = None,
     lookback_minutes: int | None = None,
     states: tuple[str, ...] | None = None,
+    missing_orders_only: bool = False,
 ) -> str:
+    if missing_orders_only and marketplace_account_id is None:
+        raise ValueError("catchup requires a marketplace account")
     if days < 1 or days > 31:
         raise ValueError("days must be between 1 and 31")
     if lookback_minutes is not None and not 1 <= lookback_minutes <= 24 * 60:
@@ -87,6 +91,7 @@ def create_job(
         "days": days,
         "lookback_minutes": lookback_minutes,
         "states": selected_states,
+        "missing_orders_only": missing_orders_only,
         "timezone": timezone_name,
         "from_ms": int(start.timestamp() * 1000),
         "to_ms": int(now.timestamp() * 1000),
@@ -232,6 +237,7 @@ async def _hydrate_page(
     body: dict[str, Any],
     *,
     headers: dict[str, str],
+    fetch_missing_entries: bool = True,
 ) -> list[dict[str, Any]]:
     included = _included_index(body)
     hydrated: list[dict[str, Any]] = []
@@ -240,7 +246,7 @@ async def _hydrate_page(
         attrs = dict(order.get("attributes") or {})
         entries = _entries_from_relationship(order, included)
         order_id = str(order.get("id") or "").strip()
-        if not entries and order_id:
+        if not entries and order_id and fetch_missing_entries:
             try:
                 entries = await _fetch_entries(client, order_id=order_id, headers=headers)
             except (httpx.HTTPError, ValueError):
@@ -300,11 +306,39 @@ def _history_record(
     return None
 
 
+def _order_external_id(payload: dict[str, Any]) -> str:
+    return str(payload.get("id") or _attrs(payload).get("code") or "").strip()
+
+
+def _known_order_ids(
+    session: Session,
+    orders: list[dict[str, Any]],
+    account_id: int,
+) -> set[str]:
+    external_ids = {_order_external_id(order) for order in orders} - {""}
+    if not external_ids:
+        return set()
+    return set(session.scalars(select(MarketplaceOrder.external_order_id).where(
+        MarketplaceOrder.marketplace_account_id == account_id,
+        MarketplaceOrder.external_order_id.in_(external_ids),
+    )))
+
+
+def _missing_orders(
+    orders: list[dict[str, Any]],
+    account_id: int,
+) -> list[dict[str, Any]]:
+    with SessionLocal() as session:
+        known_ids = _known_order_ids(session, orders, account_id)
+    return [order for order in orders if _order_external_id(order) not in known_ids]
+
+
 def _persist_orders(
     orders: list[dict[str, Any]],
     *,
     timezone_name: str,
     marketplace_account_id: int | None = None,
+    missing_orders_only: bool = False,
 ) -> tuple[int, int]:
     imported = 0
     updated = 0
@@ -323,16 +357,15 @@ def _persist_orders(
             )
             if account is None:
                 raise RuntimeError("Kaspi marketplace account is missing")
-            # Fast intake and bounded maintenance may fetch Kaspi concurrently.
-            # Lock only this five-order persistence batch so their idempotent
-            # select/insert sequence cannot race on account-scoped unique keys.
+            # Catchup fetches independently of the minute poll. Recheck under
+            # the account lock so an older snapshot cannot change an order
+            # imported by the minute poll or reconciliation while we fetched.
+            known_ids = _known_order_ids(session, orders, account.id) if missing_orders_only else set()
             for source_payload in orders:
-                source_attributes = _attrs(source_payload)
-                external_order_id = str(
-                    source_payload.get("id") or source_attributes.get("code") or ""
-                ).strip()
-                if not external_order_id:
+                external_order_id = _order_external_id(source_payload)
+                if not external_order_id or external_order_id in known_ids:
                     continue
+                source_attributes = _attrs(source_payload)
                 needs_delivery_history = (
                     _delivery_cost(source_payload) > 0
                     and courier_transmission_at(source_attributes, observed_at=observed_at) is None
@@ -362,6 +395,8 @@ def _persist_orders(
                 )
                 if result.created:
                     imported += 1
+                    if missing_orders_only:
+                        known_ids.add(external_order_id)
                 elif result.changed:
                     updated += 1
                 # Adding/receiving an inventory batch already reconciles every
@@ -414,6 +449,7 @@ async def _persist_orders_in_batches(
     *,
     timezone_name: str,
     marketplace_account_id: int | None = None,
+    missing_orders_only: bool = False,
 ) -> tuple[int, int]:
     """Persist bounded transactions and yield between them.
 
@@ -428,6 +464,8 @@ async def _persist_orders_in_batches(
         persistence_options: dict[str, Any] = {"timezone_name": timezone_name}
         if marketplace_account_id is not None:
             persistence_options["marketplace_account_id"] = marketplace_account_id
+        if missing_orders_only:
+            persistence_options["missing_orders_only"] = True
         persistence = asyncio.create_task(asyncio.to_thread(
             _persist_orders,
             batch,
@@ -481,15 +519,24 @@ async def run_job(
             if marketplace_account_id is not None
             else job.get("marketplace_account_id")
         )
+        missing_orders_only = bool(job.get("missing_orders_only"))
+        if missing_orders_only and selected_account_id is None:
+            raise ValueError("catchup requires a marketplace account")
         day_ms = 24 * 60 * 60 * 1000
         min_split_ms = 60 * 60 * 1000
         selected_states = tuple(job.get("states") or KASPI_STATES)
         base_chunks: list[tuple[str, int, int]] = []
         cursor = int(job["from_ms"])
-        while cursor <= int(job["to_ms"]):
-            end = min(cursor + day_ms - 1, int(job["to_ms"]))
-            base_chunks.append((_ALL_STATES, cursor, end))
-            for state in selected_states:
+        stop_at = int(job["to_ms"])
+        ordered_states = (
+            (*selected_states, _ALL_STATES) if missing_orders_only else (_ALL_STATES, *selected_states)
+        )
+        while cursor <= stop_at:
+            if missing_orders_only and stop_at - cursor <= day_ms:
+                end = stop_at
+            else:
+                end = min(cursor + day_ms - 1, stop_at)
+            for state in ordered_states:
                 base_chunks.append((state, cursor, end))
             cursor = end + 1
 
@@ -539,12 +586,20 @@ async def run_job(
                             client,
                             body if isinstance(body, dict) else {},
                             headers=headers,
+                            fetch_missing_entries=not missing_orders_only,
                         )
                         async with lock:
                             for item in page_items:
-                                key = str(item.get("id") or _attrs(item).get("code") or "")
-                                if key:
-                                    unique[key] = item
+                                if missing_orders_only and not start_ms <= _creation_ms(item) <= end_ms:
+                                    continue
+                                key = _order_external_id(item)
+                                if not key:
+                                    continue
+                                if missing_orders_only and not _attrs(item).get("entries"):
+                                    inline_entries = _attrs(unique.get(key, {})).get("entries")
+                                    if inline_entries:
+                                        item["attributes"]["entries"] = inline_entries
+                                unique[key] = item
                             job["orders_count"] = len(unique)
                             label = "ALL" if state == _ALL_STATES else state
                             job["message"] = (
@@ -564,7 +619,9 @@ async def run_job(
                         async with lock:
                             job["request_count"] += 1
                         span = end_ms - start_ms + 1
-                        if page_number == 0 and span > min_split_ms:
+                        if page_number == 0 and span > min_split_ms and (
+                            not missing_orders_only or state != _ALL_STATES
+                        ):
                             middle = start_ms + span // 2
                             await fetch_range(state, start_ms, middle - 1)
                             await fetch_range(state, middle, end_ms)
@@ -623,20 +680,42 @@ async def run_job(
                             job["errors"] = list(errors)
                         queue.task_done()
 
-            await asyncio.gather(*(worker() for _ in range(3)))
+            await asyncio.gather(*(worker() for _ in range(2 if missing_orders_only else 3)))
 
-        orders = sorted(unique.values(), key=_creation_ms, reverse=True)
-        job["status"] = "saving_orders"
-        job["message"] = f"Получено {len(orders)} заказов. Сохраняем их в CRM"
+            orders = sorted(unique.values(), key=_creation_ms, reverse=True)
+            job["status"] = "saving_orders"
+            job["message"] = f"Получено {len(orders)} заказов. Сохраняем их в CRM"
+            if missing_orders_only:
+                account_id = int(selected_account_id)
+                candidates = await asyncio.to_thread(_missing_orders, orders, account_id)
+                for start in range(0, len(candidates), ORDER_PERSIST_BATCH_SIZE):
+                    batch = []
+                    for item in candidates[start : start + ORDER_PERSIST_BATCH_SIZE]:
+                        if not _attrs(item).get("entries"):
+                            item, = await _hydrate_page(client, {"data": [item]}, headers=headers)
+                        if not _attrs(item).get("entries"):
+                            errors.append({"kind": "entries_unavailable"})
+                        batch.append(item)
+                    imported, _ = await _persist_orders_in_batches(
+                        batch,
+                        timezone_name=str(job["timezone"]),
+                        marketplace_account_id=account_id,
+                        missing_orders_only=True,
+                    )
+                    job["imported_count"] += imported
+
+        if missing_orders_only:
+            imported, updated = job["imported_count"], 0
+        else:
+            imported, updated = await _persist_orders_in_batches(
+                orders,
+                timezone_name=str(job["timezone"]),
+                marketplace_account_id=(
+                    None if selected_account_id is None else int(selected_account_id)
+                ),
+            )
         state_counts = Counter(_state_name(item) for item in orders)
         latest_ms = max((_creation_ms(item) for item in orders), default=0)
-        imported, updated = await _persist_orders_in_batches(
-            orders,
-            timezone_name=str(job["timezone"]),
-            marketplace_account_id=(
-                None if selected_account_id is None else int(selected_account_id)
-            ),
-        )
         job["orders_count"] = len(orders)
         job["imported_count"] = imported
         job["updated_count"] = updated
@@ -651,6 +730,10 @@ async def run_job(
             f"Готово: {len(orders)} уникальных заказов{freshness}, "
             f"ошибок отдельных диапазонов: {len(errors)}"
         )
+    except asyncio.CancelledError:
+        job["status"] = "failed"
+        job["message"] = "Загрузка прервана до завершения"
+        raise
     except Exception as exc:
         job["status"] = "failed"
         job["message"] = f"Загрузка остановлена: {type(exc).__name__}: {exc}"
