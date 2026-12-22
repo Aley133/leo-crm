@@ -348,10 +348,18 @@ def test_slow_catchup_leaves_minute_polling_available(monkeypatch):
 
 
 def test_catchup_requests_entries_once_and_only_for_missing_orders(monkeypatch):
+    job_id = kaspi_raw_receiver_jobs.create_job(
+        days=1, lookback_minutes=1440, marketplace_account_id=11,
+        states=("NEW",), missing_orders_only=True,
+    )
+    job = kaspi_raw_receiver_jobs.JOBS[job_id]
+    recent = job["to_ms"] - 1000
     duplicate_pages = [
-        {"id": "already-synced", "attributes": {"state": "NEW"}},
-        {"id": "missed", "attributes": {"state": "NEW"}},
+        {"id": "already-synced", "attributes": {"state": "NEW", "creationDate": recent}},
+        {"id": "missed", "attributes": {"state": "NEW", "creationDate": recent}},
+        {"id": "outside-window", "attributes": {"state": "NEW", "creationDate": job["from_ms"] - 1}},
     ]
+    list_reads = []
     detail_reads = []
     saved = []
 
@@ -362,8 +370,9 @@ def test_catchup_requests_entries_once_and_only_for_missing_orders(monkeypatch):
         async def __aexit__(self, *_args):
             pass
 
-        async def get(self, url, **_kwargs):
+        async def get(self, url, **kwargs):
             assert url == "/orders"
+            list_reads.append(kwargs["params"])
             return httpx.Response(
                 200,
                 request=httpx.Request("GET", "https://example.test/orders"),
@@ -388,13 +397,9 @@ def test_catchup_requests_entries_once_and_only_for_missing_orders(monkeypatch):
     monkeypatch.setattr(kaspi_raw_receiver_jobs, "_fetch_entries", entries)
     monkeypatch.setattr(kaspi_raw_receiver_jobs, "_missing_orders", find_missing)
     monkeypatch.setattr(kaspi_raw_receiver_jobs, "_persist_orders_in_batches", persist)
-    job_id = kaspi_raw_receiver_jobs.create_job(
-        days=1, lookback_minutes=1440, marketplace_account_id=11,
-        states=("NEW",), missing_orders_only=True,
-    )
     asyncio.run(kaspi_raw_receiver_jobs.run_job(job_id, api_token="test-token"))
-    job = kaspi_raw_receiver_jobs.JOBS[job_id]
 
+    assert len(list_reads) == 2
     assert detail_reads == ["missed"]
     assert [order["id"] for order in saved] == ["missed"]
     assert saved[0]["attributes"]["entries"][0]["id"] == "line-1"

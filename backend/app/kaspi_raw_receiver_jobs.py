@@ -527,9 +527,15 @@ async def run_job(
         selected_states = tuple(job.get("states") or KASPI_STATES)
         base_chunks: list[tuple[str, int, int]] = []
         cursor = int(job["from_ms"])
-        while cursor <= int(job["to_ms"]):
-            end = min(cursor + day_ms - 1, int(job["to_ms"]))
-            ordered_states = (*selected_states, _ALL_STATES) if missing_orders_only else (_ALL_STATES, *selected_states)
+        stop_at = int(job["to_ms"])
+        ordered_states = (
+            (*selected_states, _ALL_STATES) if missing_orders_only else (_ALL_STATES, *selected_states)
+        )
+        while cursor <= stop_at:
+            if missing_orders_only and stop_at - cursor <= day_ms:
+                end = stop_at
+            else:
+                end = min(cursor + day_ms - 1, stop_at)
             for state in ordered_states:
                 base_chunks.append((state, cursor, end))
             cursor = end + 1
@@ -584,6 +590,8 @@ async def run_job(
                         )
                         async with lock:
                             for item in page_items:
+                                if missing_orders_only and not start_ms <= _creation_ms(item) <= end_ms:
+                                    continue
                                 key = _order_external_id(item)
                                 if not key:
                                     continue
