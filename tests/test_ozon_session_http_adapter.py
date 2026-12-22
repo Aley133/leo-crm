@@ -201,3 +201,51 @@ def test_monitor_ignores_unavailable_html_after_a_redirect(client):
     client._do = storefront
     with pytest.raises(AdapterParseError, match="no confirmed KZT price"):
         _read()
+
+
+@pytest.mark.parametrize(
+    ("product_id", "has_stock_widget", "available"),
+    [
+        ("123456789", True, False),
+        ("987654321", True, None),
+        ("123456789", False, None),
+    ],
+)
+def test_monitor_requires_the_same_id_and_the_sold_out_widget_on_search_redirect(
+    client, product_id, has_stock_widget, available,
+):
+    page_url = "https://www.ozon.kz/search/?text=vitamin&product_id=" + product_id
+    composer_url = "https://www.ozon.kz/page/json/v2?" + urlencode({
+        "url": "/search/?text=vitamin&product_id=" + product_id,
+    })
+    stock_widget = ' data-widget="webOutOfStock"' if has_stock_widget else ""
+    html = (
+        '<div data-widget="webPdpGrid"><div data-widget="textBlock">Товар закончился</div>'
+        f'<div data-widget="webPdpGrid"><div{stock_widget}>5 348 ₸ Инозитол</div></div></div>'
+        '<div data-widget="webRecommendation">Есть дешевле 500 ₸</div>'
+    )
+
+    def storefront(url, *, headers, inspect_product_html=False):
+        if inspect_product_html:
+            assert url == URL
+            return OzonSessionHttpClient._do(client, url, headers={"accept": "text/html"}, inspect_product_html=True)
+        return _attempt("500 ₸", final_url=composer_url)
+
+    client.session = SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(
+        status_code=200,
+        text=html,
+        url=page_url,
+        content=b"",
+        headers={"content-type": "text/html"},
+    ))
+    client.config.timeout = 5
+    client.profile.merge_cookie_values = lambda updates: 0
+    client._do = storefront
+
+    if available is None:
+        with pytest.raises(AdapterParseError, match="redirected away"):
+            _read()
+    else:
+        offer = _read()
+        assert offer.available is available
+        assert offer.price is None

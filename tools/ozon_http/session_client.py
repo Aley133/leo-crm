@@ -4,7 +4,7 @@ import json
 import time
 from typing import Any
 
-from backend.app.ozon_monitor_offer import same_ozon_product_route
+from backend.app.ozon_monitor_offer import same_ozon_out_of_stock_redirect, same_ozon_product_route
 
 from .config import Config, ROOT
 from .parser import (
@@ -87,7 +87,9 @@ class OzonSessionHttpClient:
             return result
         if inspect_product_html:
             if not result["blocked"] and result["content_type"].startswith("text/html"):
-                result["unavailability"] = parse_product_html_unavailability(text)
+                result["unavailability"] = parse_product_html_unavailability(
+                    text, stock_redirect=same_ozon_out_of_stock_redirect(url, str(resp.url)),
+                )
             return result
         try:
             payload = resp.json()
@@ -193,9 +195,8 @@ class OzonSessionHttpClient:
         )
         payload = raw.pop("payload", None)
         raw.pop("parsed", None)
-        matching_card = not exact_monitor_card or same_ozon_product_route(
-            product_url, str(raw.get("final_url") or ""),
-        )
+        final_url = str(raw.get("final_url") or "")
+        matching_card = not exact_monitor_card or same_ozon_product_route(product_url, final_url)
         card = (
             parse_product_page(
                 payload,
@@ -214,6 +215,8 @@ class OzonSessionHttpClient:
         if exact_monitor_card and valid_response and not has_price:
             if not matching_card:
                 outcome = "route_changed"
+                if same_ozon_out_of_stock_redirect(product_url, final_url):
+                    outcome = self._product_html_unavailability(product_url) or outcome
             else:
                 outcome = (
                     parse_product_page_unavailability(payload, pid)
@@ -246,12 +249,18 @@ class OzonSessionHttpClient:
             headers=self.profile.request_headers_for_page(product_url),
             inspect_product_html=True,
         )
-        if result.get("blocked") or not same_ozon_product_route(product_url, str(result.get("final_url") or "")):
+        if result.get("blocked"):
             return None
-        if result.get("status_code") == 404:
-            return "not_found"
-        if result.get("status_code") == 200:
-            return result.get("unavailability")
+        final_url = str(result.get("final_url") or "")
+        status = result.get("status_code")
+        outcome = result.get("unavailability")
+        if same_ozon_product_route(product_url, final_url):
+            if status == 404:
+                return "not_found"
+            if status == 200:
+                return outcome
+        if status == 200 and outcome == "out_of_stock" and same_ozon_out_of_stock_redirect(product_url, final_url):
+            return outcome
         return None
 
     def product_page_delivery_html(self, product_url: str) -> dict[str, Any]:

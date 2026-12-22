@@ -503,9 +503,11 @@ class _ProductWidgetHtmlParser(HTMLParser):
         "link", "meta", "param", "source", "track", "wbr",
     }
 
-    def __init__(self, widget: str) -> None:
+    def __init__(self, widget: str, *, required_children: frozenset[str] = frozenset()) -> None:
         super().__init__(convert_charrefs=True)
         self.widget = widget
+        self.required_children = required_children
+        self.children: set[str] = set()
         self.depth = 0
         self.ignored_depth = 0
         self.parts: list[str] = []
@@ -513,12 +515,16 @@ class _ProductWidgetHtmlParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = {str(key).casefold(): str(value or "") for key, value in attrs}
+        widget = attributes.get("data-widget", "").casefold()
         if self.depth == 0:
-            if attributes.get("data-widget", "").casefold() != self.widget:
+            if widget != self.widget:
                 return
             self.depth = 1
             self.parts = []
+            self.children.clear()
             return
+        if widget and self.required_children:
+            self.children.add(widget)
         if tag.casefold() not in self._VOID_TAGS:
             self.depth += 1
         if tag.casefold() in {"script", "style", "noscript"}:
@@ -535,7 +541,7 @@ class _ProductWidgetHtmlParser(HTMLParser):
         self.depth -= 1
         if self.depth == 0:
             text = " ".join(" ".join(self.parts).split())
-            if text:
+            if text and self.required_children.issubset(self.children):
                 self.widgets.append(text)
             self.parts = []
             self.ignored_depth = 0
@@ -580,8 +586,18 @@ def parse_product_page_unavailability(payload: dict[str, Any], product_id: str) 
     return None
 
 
-def parse_product_html_unavailability(html: str) -> str | None:
+def parse_product_html_unavailability(html: str, *, stock_redirect: bool = False) -> str | None:
     """Classify explicit storefront messages in their own widgets only."""
+    if stock_redirect:
+        parser = _ProductWidgetHtmlParser(
+            "webpdpgrid", required_children=frozenset({"textblock", "weboutofstock"}),
+        )
+        parser.feed(html)
+        parser.close()
+        if any(text.casefold().startswith("товар закончился ") for text in parser.widgets):
+            return "out_of_stock"
+        return None
+
     for widget, (outcome, markers) in _PRODUCT_UNAVAILABLE_WIDGETS.items():
         parser = _ProductWidgetHtmlParser(widget)
         parser.feed(html)
