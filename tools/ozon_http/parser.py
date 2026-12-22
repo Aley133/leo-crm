@@ -495,16 +495,19 @@ PAYMENT_TIMING_MARKERS = (
 MAX_CONFIRMED_DELIVERY_DAYS = 60
 
 
-class _CurrentProductDeliveryHtmlParser(HTMLParser):
-    """Collect visible text only from the current PDP add-to-cart widget."""
+class _ProductWidgetHtmlParser(HTMLParser):
+    """Collect text from one named product-page widget."""
 
     _VOID_TAGS = {
         "area", "base", "br", "col", "embed", "hr", "img", "input",
         "link", "meta", "param", "source", "track", "wbr",
     }
 
-    def __init__(self) -> None:
+    def __init__(self, widget: str, *, required_children: frozenset[str] = frozenset()) -> None:
         super().__init__(convert_charrefs=True)
+        self.widget = widget
+        self.required_children = required_children
+        self.children: set[str] = set()
         self.depth = 0
         self.ignored_depth = 0
         self.parts: list[str] = []
@@ -512,12 +515,16 @@ class _CurrentProductDeliveryHtmlParser(HTMLParser):
 
     def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attributes = {str(key).casefold(): str(value or "") for key, value in attrs}
+        widget = attributes.get("data-widget", "").casefold()
         if self.depth == 0:
-            if attributes.get("data-widget", "").casefold() != "webaddtocart":
+            if widget != self.widget:
                 return
             self.depth = 1
             self.parts = []
+            self.children.clear()
             return
+        if widget and self.required_children:
+            self.children.add(widget)
         if tag.casefold() not in self._VOID_TAGS:
             self.depth += 1
         if tag.casefold() in {"script", "style", "noscript"}:
@@ -534,7 +541,7 @@ class _CurrentProductDeliveryHtmlParser(HTMLParser):
         self.depth -= 1
         if self.depth == 0:
             text = " ".join(" ".join(self.parts).split())
-            if text:
+            if text and self.required_children.issubset(self.children):
                 self.widgets.append(text)
             self.parts = []
             self.ignored_depth = 0
@@ -542,6 +549,62 @@ class _CurrentProductDeliveryHtmlParser(HTMLParser):
     def handle_data(self, data: str) -> None:
         if self.depth and not self.ignored_depth and str(data or "").strip():
             self.parts.append(str(data).strip())
+
+
+_PRODUCT_UNAVAILABLE_WIDGETS = {
+    "error": ("not_found", ("такой страницы не существует",)),
+    "weboutofstock": ("out_of_stock", (
+        "товар закончился", "этого товара нет в наличии", "товара нет в наличии",
+    )),
+}
+
+
+def parse_product_page_unavailability(payload: dict[str, Any], product_id: str) -> str | None:
+    """Recognize an explicit error or stock message scoped to the pinned card."""
+    states = payload.get("widgetStates")
+    if not isinstance(states, dict):
+        return None
+    for key, value in states.items():
+        rule = _PRODUCT_UNAVAILABLE_WIDGETS.get(str(key).casefold().split("-", 1)[0])
+        if rule is None:
+            continue
+        state = _jsonish(value)
+        if not isinstance(state, dict) or any(
+            str(state[field]) != product_id
+            for field in ("sku", "skuId", "productId")
+            if state.get(field) is not None
+        ):
+            continue
+        outcome, markers = rule
+        if any(
+            marker in " ".join(item.casefold().split())
+            for item in _walk(state)
+            if isinstance(item, str)
+            for marker in markers
+        ):
+            return outcome
+    return None
+
+
+def parse_product_html_unavailability(html: str, *, stock_redirect: bool = False) -> str | None:
+    """Classify explicit storefront messages in their own widgets only."""
+    if stock_redirect:
+        parser = _ProductWidgetHtmlParser(
+            "webpdpgrid", required_children=frozenset({"textblock", "weboutofstock"}),
+        )
+        parser.feed(html)
+        parser.close()
+        if any(text.casefold().startswith("товар закончился ") for text in parser.widgets):
+            return "out_of_stock"
+        return None
+
+    for widget, (outcome, markers) in _PRODUCT_UNAVAILABLE_WIDGETS.items():
+        parser = _ProductWidgetHtmlParser(widget)
+        parser.feed(html)
+        parser.close()
+        if any(marker in text.casefold() for text in parser.widgets for marker in markers):
+            return outcome
+    return None
 
 
 def parse_product_html_delivery(html: str, *, today: date | None = None) -> dict[str, Any]:
@@ -552,7 +615,7 @@ def parse_product_html_delivery(html: str, *, today: date | None = None) -> dict
     widgets, so their dates never enter this parser.
     """
 
-    parser = _CurrentProductDeliveryHtmlParser()
+    parser = _ProductWidgetHtmlParser("webaddtocart")
     try:
         parser.feed(str(html or ""))
         parser.close()

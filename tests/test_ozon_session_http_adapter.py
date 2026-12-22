@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from types import SimpleNamespace
 from urllib.parse import urlencode
 
@@ -8,7 +9,7 @@ import pytest
 
 from backend.app.ozon_monitor_offer import OZON_EXACT_CARD_VERSION
 from backend.app.supplier_adapters.base import AccessStrategy, AdapterRequest
-from backend.app.supplier_adapters.errors import AdapterBlockedError, AdapterParseError
+from backend.app.supplier_adapters.errors import AdapterBlockedError, AdapterNotFoundError, AdapterParseError
 from tools.ozon_http import adapter as adapter_module
 from tools.ozon_http.adapter import OzonSessionHttpAdapter
 from tools.ozon_http.session_client import OzonSessionHttpClient
@@ -121,3 +122,130 @@ def test_session_adapter_classifies_blocked_response(client):
     client._do = lambda *args, **kwargs: {"status_code": 403, "blocked": True}
     with pytest.raises(AdapterBlockedError):
         _read()
+
+
+def test_monitor_recognizes_explicit_out_of_stock_from_card_json(client):
+    attempt = _attempt(price=None)
+    attempt["payload"]["widgetStates"]["webOutOfStock"] = json.dumps({"title": "Товар закончился"})
+    client._do = lambda *args, **kwargs: attempt
+    offer = _read()
+    assert offer.available is False
+    assert offer.stock == 0
+    assert offer.price is None
+    assert offer.raw_metadata["source"] == "product_page.webOutOfStock"
+
+
+def test_monitor_ignores_stock_message_for_another_sku(client):
+    attempt = _attempt(price=None)
+    attempt["payload"]["widgetStates"]["webOutOfStock-987654321-default-1"] = {
+        "skuId": "987654321",
+        "title": "Товар закончился",
+    }
+    client._do = lambda *args, **kwargs: attempt
+    with pytest.raises(AdapterParseError, match="no confirmed KZT price"):
+        _read()
+
+
+@pytest.mark.parametrize(
+    ("widget", "message", "error"),
+    [
+        ("error", "Такой страницы не существует", AdapterNotFoundError),
+        ("webOutOfStock", "Товар закончился", None),
+        ("webRecommendation", "Товар закончился", AdapterParseError),
+    ],
+)
+def test_monitor_checks_storefront_widgets_when_the_composer_has_no_price(client, widget, message, error):
+    composer_url = "https://www.ozon.kz/page/json/v2?" + urlencode({"url": "/product/pinned-123456789/"})
+
+    def storefront(url, *, headers, inspect_product_html=False):
+        if not inspect_product_html:
+            assert url == composer_url
+            return _attempt(price=None, final_url=composer_url)
+        assert url == URL
+        return OzonSessionHttpClient._do(client, url, headers={"accept": "text/html"}, inspect_product_html=True)
+
+    client.session = SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(
+        status_code=200,
+        text=(
+            f'<div data-widget="{widget}"><h2>{message}</h2></div>'
+            '<div data-widget="webRecommendation">Есть дешевле 500 ₸</div>'
+        ),
+        url=URL,
+        content=b"",
+        headers={"content-type": "text/html"},
+    ))
+    client.config.timeout = 5
+    client.profile.merge_cookie_values = lambda updates: 0
+    client.profile.rewritten_page_url = lambda url: composer_url
+    client._do = storefront
+
+    if error:
+        with pytest.raises(error):
+            _read()
+    else:
+        offer = _read()
+        assert offer.price is None
+        assert offer.available is False
+
+
+def test_monitor_ignores_unavailable_html_after_a_redirect(client):
+    def storefront(url, *, headers, inspect_product_html=False):
+        if not inspect_product_html:
+            return _attempt(price=None)
+        return {
+            "status_code": 200,
+            "final_url": "https://www.ozon.kz/product/other-987654321/",
+            "unavailability": "out_of_stock",
+        }
+
+    client._do = storefront
+    with pytest.raises(AdapterParseError, match="no confirmed KZT price"):
+        _read()
+
+
+@pytest.mark.parametrize(
+    ("product_id", "has_stock_widget", "available"),
+    [
+        ("123456789", True, False),
+        ("987654321", True, None),
+        ("123456789", False, None),
+    ],
+)
+def test_monitor_requires_the_same_id_and_the_sold_out_widget_on_search_redirect(
+    client, product_id, has_stock_widget, available,
+):
+    page_url = "https://www.ozon.kz/search/?text=vitamin&product_id=" + product_id
+    composer_url = "https://www.ozon.kz/page/json/v2?" + urlencode({
+        "url": "/search/?text=vitamin&product_id=" + product_id,
+    })
+    stock_widget = ' data-widget="webOutOfStock"' if has_stock_widget else ""
+    html = (
+        '<div data-widget="webPdpGrid"><div data-widget="textBlock">Товар закончился</div>'
+        f'<div data-widget="webPdpGrid"><div{stock_widget}>5 348 ₸ Инозитол</div></div></div>'
+        '<div data-widget="webRecommendation">Есть дешевле 500 ₸</div>'
+    )
+
+    def storefront(url, *, headers, inspect_product_html=False):
+        if inspect_product_html:
+            assert url == URL
+            return OzonSessionHttpClient._do(client, url, headers={"accept": "text/html"}, inspect_product_html=True)
+        return _attempt("500 ₸", final_url=composer_url)
+
+    client.session = SimpleNamespace(get=lambda *args, **kwargs: SimpleNamespace(
+        status_code=200,
+        text=html,
+        url=page_url,
+        content=b"",
+        headers={"content-type": "text/html"},
+    ))
+    client.config.timeout = 5
+    client.profile.merge_cookie_values = lambda updates: 0
+    client._do = storefront
+
+    if available is None:
+        with pytest.raises(AdapterParseError, match="redirected away"):
+            _read()
+    else:
+        offer = _read()
+        assert offer.available is available
+        assert offer.price is None

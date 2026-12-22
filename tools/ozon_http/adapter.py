@@ -68,30 +68,41 @@ class OzonSessionHttpAdapter:
             raise AdapterBlockedError(http_status=status or None)
         if status != 200:
             raise AdapterNetworkError(f"Ozon HTTP request failed with status {status or 'unknown'}")
-        if not result.get("ok"):
-            raise AdapterParseError("Ozon returned an incomplete product response", http_status=200)
+        sku = ozon_product_id(request.url)
+        if result.get("product_id") != sku:
+            raise AdapterParseError("Ozon returned a different product card", http_status=200)
 
         card = result.get("card") or {}
-        sku = ozon_product_id(request.url)
+        outcome = result.get("card_outcome")
         price = result.get("price_kzt")
         source = result.get("price_source")
-        if (
-            result.get("product_id") != sku
+        out_of_stock = outcome == "out_of_stock"
+        if outcome == "not_found":
+            raise AdapterNotFoundError("Ozon says this exact product page does not exist")
+        if out_of_stock:
+            price = None
+            source = "webOutOfStock"
+        elif (
+            not result.get("ok")
             or not isinstance(source, str)
             or not source.lower().startswith("webprice")
             or not isinstance(price, int)
             or isinstance(price, bool)
             or price <= 0
         ):
-            raise AdapterParseError("Ozon returned no confirmed KZT price for the exact card", http_status=200)
+            message = {
+                "route_changed": "Ozon redirected away from the pinned product card",
+                "no_page_json": "Ozon returned no JSON for the pinned product card",
+            }.get(outcome, "Ozon returned no confirmed KZT price for the exact card")
+            raise AdapterParseError(message, http_status=200)
 
         seller_name = str(card.get("seller_name") or "").strip() or None
         return NormalizedOffer(
             supplier_product_id=request.supplier_product_id,
-            price=Decimal(price),
+            price=None if out_of_stock else Decimal(price),
             old_price=None,
-            available=True,
-            stock=None,
+            available=not out_of_stock,
+            stock=0 if out_of_stock else None,
             delivery_days=result.get("delivery_days"),
             seller=seller_name,
             adapter_schema_version=self.code,

@@ -61,6 +61,7 @@ jobs:
           if (-not $desktopVersion -or $desktopVersion -ne $installerVersion) {
             throw "Browser Agent version mismatch: desktop=$desktopVersion installer=$installerVersion"
           }
+          Add-Content -Path $env:GITHUB_ENV -Value "LEO_BROWSER_AGENT_RELEASE_VERSION=$desktopVersion"
 
       - name: Build application executables
         shell: pwsh
@@ -113,7 +114,7 @@ jobs:
           git tag -f browser-agent-latest $env:GITHUB_SHA
           git push origin refs/tags/browser-agent-latest --force
           gh release view browser-agent-latest *> $null
-          $notes = "LEO HTTP Agent 0.3.9. Мониторинг Ozon берёт цену из карточки по сохранённой ссылке поставщика. Сигналы используют подтверждённые цены этой карточки."
+          $notes = "LEO HTTP Agent $env:LEO_BROWSER_AGENT_RELEASE_VERSION. Мониторинг Ozon берёт цену из карточки по сохранённой ссылке поставщика и различает недоступную карточку, отсутствие товара и неполный ответ."
           if ($LASTEXITCODE -ne 0) {
             gh release create browser-agent-latest --title "LEO Windows Agents" --notes $notes
           } else {
