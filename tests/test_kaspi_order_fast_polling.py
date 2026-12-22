@@ -1,8 +1,13 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
+
+import httpx
+from sqlalchemy import select
+from sqlalchemy.orm import sessionmaker
 
 from backend.app import (
     kaspi_order_polling,
@@ -10,6 +15,7 @@ from backend.app import (
     kaspi_raw_receiver_jobs,
 )
 from backend.app.commerce import api as commerce_api
+from backend.app.models import MarketplaceAccount, MarketplaceOrder
 
 
 def test_fast_raw_job_reads_only_recent_active_order_window() -> None:
@@ -275,6 +281,7 @@ def test_failed_catchup_does_not_replace_fast_intake_or_retry_immediately(monkey
             fast_count[0] += 1
 
     async def wait(_stop, _seconds):
+        await asyncio.sleep(0)
         clock[0] += 60 if fast_count[0] == 1 else 901
         if fast_count[0] == 3:
             stop.set()
@@ -297,3 +304,137 @@ def test_order_error_categories_do_not_expose_request_details():
         {"kind":"timeout", "error":"ReadTimeout"},
     ]
     assert kaspi_order_polling._raw_error_categories(errors) == ['http_403', 'timeout']
+
+
+def test_slow_catchup_leaves_minute_polling_available(monkeypatch):
+    stop = asyncio.Event()
+    started = asyncio.Event()
+    hooks = []
+    clock = [0.0]
+
+    async def run_cycle(**options):
+        if options["lookback_minutes"] == kaspi_order_polling.CATCHUP_LOOKBACK_MINUTES:
+            hooks.append("catchup_started")
+            assert not kaspi_order_polling.order_sync_lock().locked()
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            finally:
+                hooks.append("catchup_stopped")
+        else:
+            assert kaspi_order_polling.order_sync_lock().locked()
+            kaspi_order_polling.LAST_RUN["status"] = "completed"
+            hooks.append("minute")
+            if hooks.count("minute") == 3:
+                stop.set()
+
+    async def wait(_stop, _seconds):
+        await started.wait()
+        clock[0] += 901
+        return stop.is_set()
+
+    monkeypatch.setattr(kaspi_order_polling, "LAST_RUN", {})
+    monkeypatch.setattr(kaspi_order_polling, "polling_enabled", lambda: True)
+    monkeypatch.setattr(kaspi_order_polling, "polling_startup_delay_seconds", lambda: 0)
+    monkeypatch.setattr(kaspi_order_polling, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(kaspi_order_polling, "_wait_or_stop", wait)
+    monkeypatch.setattr(kaspi_order_polling, "run_poll_cycle", run_cycle)
+
+    asyncio.run(kaspi_order_polling.polling_loop(stop))
+
+    assert hooks == ["minute", "catchup_started", "minute", "minute", "catchup_stopped"]
+    assert kaspi_order_polling.LAST_RUN["status"] == "completed"
+    assert kaspi_order_polling.LAST_RUN["catchup"]["status"] == "cancelled"
+
+
+def test_catchup_requests_entries_once_and_only_for_missing_orders(monkeypatch):
+    duplicate_pages = [
+        {"id": "already-synced", "attributes": {"state": "NEW"}},
+        {"id": "missed", "attributes": {"state": "NEW"}},
+    ]
+    detail_reads = []
+    saved = []
+
+    class Client:
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *_args):
+            pass
+
+        async def get(self, url, **_kwargs):
+            assert url == "/orders"
+            return httpx.Response(
+                200,
+                request=httpx.Request("GET", "https://example.test/orders"),
+                json={"data": duplicate_pages, "meta": {"pageCount": 1}},
+            )
+
+    async def entries(_client, *, order_id, headers):
+        detail_reads.append(order_id)
+        return [{"id": "line-1", "attributes": {"name": "Recovered order line"}}]
+
+    def find_missing(orders, account_id):
+        assert account_id == 11
+        assert {row["id"] for row in orders} == {"already-synced", "missed"}
+        return [order for order in orders if order["id"] == "missed"]
+
+    async def persist(orders, **options):
+        assert options["missing_orders_only"] is True
+        saved.extend(orders)
+        return len(orders), 0
+
+    monkeypatch.setattr(kaspi_raw_receiver_jobs.httpx, "AsyncClient", lambda **kwargs: Client())
+    monkeypatch.setattr(kaspi_raw_receiver_jobs, "_fetch_entries", entries)
+    monkeypatch.setattr(kaspi_raw_receiver_jobs, "_missing_orders", find_missing)
+    monkeypatch.setattr(kaspi_raw_receiver_jobs, "_persist_orders_in_batches", persist)
+    job_id = kaspi_raw_receiver_jobs.create_job(
+        days=1, lookback_minutes=1440, marketplace_account_id=11,
+        states=("NEW",), missing_orders_only=True,
+    )
+    asyncio.run(kaspi_raw_receiver_jobs.run_job(job_id, api_token="test-token"))
+    job = kaspi_raw_receiver_jobs.JOBS[job_id]
+
+    assert detail_reads == ["missed"]
+    assert [order["id"] for order in saved] == ["missed"]
+    assert saved[0]["attributes"]["entries"][0]["id"] == "line-1"
+    assert job["status"] == "completed"
+    assert (job["orders_count"], job["imported_count"], job["updated_count"]) == (2, 1, 0)
+
+
+def test_catchup_rechecks_account_before_writing_a_fetched_order(db_session, monkeypatch):
+    account = MarketplaceAccount(provider="kaspi", external_account_id="bar", display_name="BARWORK")
+    db_session.add(account)
+    db_session.flush()
+    existing = MarketplaceOrder(
+        marketplace_account_id=account.id, external_order_id="saved-during-fetch",
+        status="delivered", original_status="COMPLETED", total_amount=100,
+    )
+    db_session.add(existing)
+    db_session.commit()
+    monkeypatch.setattr(
+        kaspi_raw_receiver_jobs, "SessionLocal",
+        sessionmaker(bind=db_session.get_bind(), expire_on_commit=False),
+    )
+    account_id = account.id
+    payloads = [
+        {
+            "id": external_id,
+            "attributes": {
+                "code": str(index + 1), "status": "ACCEPTED_BY_MERCHANT", "state": "NEW",
+                "totalPrice": 100, "creationDate": int(datetime.now(UTC).timestamp() * 1000),
+            },
+        }
+        for index, external_id in enumerate(("saved-during-fetch", "missed"))
+    ]
+    imported, updated = kaspi_raw_receiver_jobs._persist_orders(
+        payloads, timezone_name="Asia/Almaty", marketplace_account_id=account_id,
+        missing_orders_only=True,
+    )
+
+    db_session.refresh(existing)
+    assert existing.status == "delivered"
+    assert (imported, updated) == (1, 0)
+    assert db_session.scalar(
+        select(MarketplaceOrder).where(MarketplaceOrder.external_order_id == "missed")
+    ) is not None
