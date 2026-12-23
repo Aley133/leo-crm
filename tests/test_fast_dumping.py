@@ -235,6 +235,7 @@ def test_fifo_recovery_uses_the_regular_price_decision_below_floor(db_session, a
     with workspace_context(1):
         policy.allow_price_raise = allow_price_raise
         state.inventory_on_hand = 5
+        state.desired_stock_count = 5
         db_session.add(FastDumpingJob(
             workspace_id=1,
             product_id=product.id,
