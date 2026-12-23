@@ -81,6 +81,37 @@ def test_existing_preorder_with_fifo_recovers_before_hour_deadline(db_session, e
     assert _claim(db_session, 1).id == first_id
 
 
+@pytest.mark.parametrize("priority_active", [False, True])
+def test_due_preorder_with_fifo_gets_only_one_scan_without_autoflush(db_session, priority_active):
+    product, batch, policy, state = _seed_fast_product(db_session, quantity=4)
+    with workspace_context(1):
+        state.inventory_on_hand = 4
+        state.next_scan_at = datetime.now(UTC) - timedelta(minutes=1)
+        db_session.add(FastDumpingJob(
+            workspace_id=1,
+            product_id=product.id,
+            policy_id=policy.id,
+            status="applied",
+            completed_at=datetime.now(UTC),
+            decision_json={"fulfillment_mode": "preorder"},
+        ))
+        db_session.commit()
+
+        with db_session.no_autoflush:
+            assert schedule_due_scans(
+                db_session, workspace_id=1, priority_active=priority_active,
+            ) == 1
+        db_session.commit()
+
+        queued = db_session.scalars(select(FastDumpingJob).where(
+            FastDumpingJob.product_id == product.id,
+            FastDumpingJob.status == "queued_scan",
+        )).all()
+        assert len(queued) == 1
+        assert queued[0].id == state.active_job_id
+        assert queued[0].reason == "inventory_priority:recover_existing_fifo"
+
+
 def test_confirmed_inventory_keeps_regular_schedule(db_session):
     from backend.app.fast_dumping_service import schedule_due_scans
     product, batch, policy, state = _seed_fast_product(db_session, quantity=16)
@@ -196,6 +227,62 @@ def test_inventory_transition_retries_until_kaspi_confirmed_even_with_same_desir
             agent_id="fast-agent", lease_token=leased.lease_token, succeeded=True,
             market_payload=_market(own="20000", competitor="20010"))
     assert result["queued_apply"] is False
+
+
+@pytest.mark.parametrize("allow_price_raise", [False, True])
+def test_fifo_recovery_uses_the_regular_price_decision_below_floor(db_session, allow_price_raise):
+    product, batch, policy, state = _seed_fast_product(db_session, quantity=5)
+    with workspace_context(1):
+        policy.allow_price_raise = allow_price_raise
+        state.inventory_on_hand = 5
+        db_session.add(FastDumpingJob(
+            workspace_id=1,
+            product_id=product.id,
+            policy_id=policy.id,
+            status="applied",
+            completed_at=datetime.now(UTC) - timedelta(hours=8),
+            decision_json={"fulfillment_mode": "preorder", "stock_count": 5},
+        ))
+        db_session.commit()
+        assert schedule_due_scans(db_session, workspace_id=1) == 1
+        db_session.commit()
+
+    leased = _claim(db_session, 1)
+    with workspace_context(1):
+        result = complete_scan(
+            db_session,
+            workspace_id=1,
+            job_id=leased.id,
+            agent_id="fast-agent",
+            lease_token=leased.lease_token,
+            succeeded=True,
+            market_payload=_market(own="9000", competitor="20000"),
+        )
+        db_session.commit()
+        assert result["queued_apply"] is allow_price_raise
+        assert not leased.decision_json.get("inventory_sync_only")
+        assert Decimal("9000") < state.safe_floor_kzt
+        if allow_price_raise:
+            assert leased.decision_json["fulfillment_mode"] == "inventory"
+            assert leased.decision_json["stock_count"] == 5
+            assert Decimal(leased.decision_json["target_price_kzt"]) >= state.safe_floor_kzt
+        else:
+            assert state.next_scan_at > state.last_scanned_at
+            assert state.active_job_id is None
+
+    if allow_price_raise:
+        leased = _claim(db_session, 1)
+        with workspace_context(1):
+            prepared = prepare_apply(
+                db_session,
+                workspace_id=1,
+                job_id=leased.id,
+                agent_id="fast-agent",
+                lease_token=leased.lease_token,
+            )
+            assert prepared["ready"] is True
+            assert prepared["preorder_days"] == 0
+            assert Decimal(prepared["target_price_kzt"]) >= state.safe_floor_kzt
 
 
 def test_scanner_falls_back_to_utc_plus_five_without_tzdata(monkeypatch) -> None:

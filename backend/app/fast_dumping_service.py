@@ -760,6 +760,10 @@ def schedule_due_scans(
         if recover_inventory_transitions
         else 0
     )
+    if priority_queued:
+        # SessionLocal disables autoflush. Publish the active job IDs before
+        # counting the queue or selecting the same states for regular scans.
+        db.flush()
     if priority_active:
         queued = db.scalar(
             select(func.count())
