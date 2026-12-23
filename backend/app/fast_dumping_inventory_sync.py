@@ -8,7 +8,7 @@ from sqlalchemy.orm import Session
 
 from . import fast_dumping_offer_runtime as offer_runtime
 from . import fast_dumping_service as svc
-from .dumping_service import physical_stock_count, resolve_cost_source
+from .dumping_service import calculate_safe_floor, physical_stock_count, resolve_cost_source
 from .fast_dumping_models import FastDumpingJob, FastDumpingPolicy, FastDumpingState
 from .models import Product
 from .fast_dumping_uow import workspace_row
@@ -88,6 +88,12 @@ def _complete_scan(
     if stock <= 0 or source is None or source.kind != "inventory" or state.own_price_kzt is None:
         return result
     if not state.market_context_ok:
+        return result
+    floor = calculate_safe_floor(
+        unit_cost_kzt=source.unit_cost_kzt,
+        minimum_profit_kzt=policy.minimum_profit_kzt,
+    )
+    if state.own_price_kzt < floor:
         return result
 
     decision = offer_runtime._inventory_decision(job, state, stock)
