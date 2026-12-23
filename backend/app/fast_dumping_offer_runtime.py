@@ -218,7 +218,7 @@ def _complete_scan_v2(
             FastDumpingJob.status == "applied",
         ).order_by(FastDumpingJob.completed_at.desc(), FastDumpingJob.id.desc()).limit(1))
         was_preorder = confirmed is not None and (confirmed.decision_json or {}).get("fulfillment_mode") == "preorder"
-        if (manual_item is not None and state.own_price_kzt is not None
+        if (state.own_price_kzt is not None
                 and state.own_price_kzt < calculate_safe_floor(unit_cost_kzt=source.unit_cost_kzt,
                     minimum_profit_kzt=Decimal(policy.minimum_profit_kzt))):
             # A warehouse batch can cost more than the former supplier offer.
