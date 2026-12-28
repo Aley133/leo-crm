@@ -131,7 +131,7 @@ jobs:
           git tag -f product-test-agent-latest $env:GITHUB_SHA
           git push origin refs/tags/product-test-agent-latest --force
           gh release view product-test-agent-latest *> $null
-          $notes = "LEO Product Test Agent 1.1.30: повторная проверка сессии Kaspi при временных сетевых сбоях в заданиях предзаказа."
+          $notes = "LEO Product Test Agent 1.1.31: проверка карточки предзаказа с ограниченным повтором запроса при временном сетевом сбое."
           if ($LASTEXITCODE -ne 0) {
             gh release create product-test-agent-latest `
               --target "$env:GITHUB_SHA" `

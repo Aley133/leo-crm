@@ -2,8 +2,11 @@ from __future__ import annotations
 
 import os
 import ssl
+import time
 from pathlib import Path
 from typing import Any
+
+import httpx
 
 
 def _bundled_ca_file() -> Path | None:
@@ -77,3 +80,16 @@ def httpx_runtime_options() -> dict[str, Any]:
         # variables prevents another process from poisoning this Agent later.
         "trust_env": False,
     }
+
+
+def read_merchant_offer(client: httpx.Client, url: str, **kwargs: Any) -> httpx.Response:
+    """Retry one transient failure of the read-only offer request on the same client."""
+    try:
+        response = client.get(url, **kwargs)
+    except (httpx.TimeoutException, httpx.NetworkError):
+        pass
+    else:
+        if response.status_code not in (502, 503, 504):
+            return response
+    time.sleep(1)
+    return client.get(url, **kwargs)
