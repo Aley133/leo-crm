@@ -4,9 +4,8 @@ import json
 import time
 from typing import Any
 
-from backend.app.ozon_monitor_offer import same_ozon_out_of_stock_redirect, same_ozon_product_route
-
 from .config import Config, ROOT
+from .offer_routes import same_ozon_out_of_stock_redirect, same_ozon_product_route
 from .parser import (
     cheaper_price_hint,
     parse_other_seller_offers,
