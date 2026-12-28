@@ -21,6 +21,8 @@ MC_OAUTH_ENTRY_URL = (
 IDMC_LOGIN_PAGE = "https://idmc.shop.kaspi.kz/login"
 IDMC_LOGIN_URL = "https://idmc.shop.kaspi.kz/api/p/login"
 PROCESS_URL = "https://mc.shop.kaspi.kz/pricefeed/upload/merchant/process"
+PROBE_RETRY_DELAYS_SECONDS = (1.0, 2.0)
+TRANSIENT_PROBE_STATUSES = (502, 503, 504)
 
 
 class KaspiMerchantSession:
@@ -117,18 +119,32 @@ class KaspiMerchantSession:
                 )
             return sid
 
+    def _probe_with_retry(self, sid: str) -> dict[str, Any]:
+        probe = self.probe(sid)
+        for delay in PROBE_RETRY_DELAYS_SECONDS:
+            if (
+                probe.get("error") is None
+                and probe.get("status_code") not in TRANSIENT_PROBE_STATUSES
+            ):
+                break
+            time.sleep(delay)
+            probe = self.probe(sid)
+        return probe
+
     def ensure_valid_sid(self, *, force_refresh: bool = False) -> tuple[str, bool]:
         sid = None if force_refresh else self.load_sid()
         if sid:
-            probe = self.probe(sid)
+            probe = self._probe_with_retry(sid)
             if probe.get("ok"):
                 return sid, False
             if probe.get("status_code") not in (401, 403):
-                raise RuntimeError(f"Kaspi session probe failed: {probe}")
+                raise RuntimeError(f"Не удалось проверить сессию Kaspi: {probe}")
         sid = self.refresh_sid()
-        probe = self.probe(sid)
+        probe = self._probe_with_retry(sid)
         if not probe.get("ok"):
-            raise RuntimeError(f"Fresh mc-sid rejected by Kaspi: {probe}")
+            if probe.get("status_code") in (401, 403):
+                raise RuntimeError(f"Kaspi отклонил новую сессию: HTTP {probe['status_code']}")
+            raise RuntimeError(f"Не удалось проверить новую сессию Kaspi: {probe}")
         self.save_sid(sid)
         return sid, True
 
