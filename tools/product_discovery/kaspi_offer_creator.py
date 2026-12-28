@@ -9,6 +9,7 @@ from typing import Any
 import httpx
 
 from tools.kaspi_fast_dumping_session import KaspiMerchantSession
+from tools.kaspi_fast_http_runtime import read_merchant_offer
 
 BFF_OFFER_URL = "https://mc.shop.kaspi.kz/bff/offer-view/list"
 PROCESS_URL = "https://mc.shop.kaspi.kz/pricefeed/upload/merchant/process"
@@ -144,18 +145,31 @@ class MerchantOfferApi:
         if not live:
             raise RuntimeError("Live Kaspi write was not authorized")
 
-    def _headers(self, sid: str) -> dict[str, str]:
-        return {
+    def _headers(self, sid: str | None = None) -> dict[str, str]:
+        headers = {
             "Accept": "application/json, text/plain, */*",
             "Content-Type": "application/json",
-            "Cookie": f"mc-sid={sid}",
             "X-Auth-Version": "3",
             "Origin": "https://kaspi.kz",
             "Referer": "https://kaspi.kz/",
             "User-Agent": self.session.user_agent,
         }
+        if sid is not None:
+            headers["Cookie"] = f"mc-sid={sid}"
+        return headers
 
     def _request_json(self, method: str, url: str, *, json_body: Any = None, params: dict[str, Any] | None = None):
+        authenticated_client = getattr(self.session, "authenticated_client", None)
+        if method == "GET" and url == BFF_OFFER_URL and callable(authenticated_client):
+            # The protected offer read can validate the saved session itself.
+            headers = self._headers()
+            response = read_merchant_offer(authenticated_client(), url, headers=headers, params=params)
+            if response.status_code in (401, 403):
+                response = read_merchant_offer(
+                    authenticated_client(force_refresh=True), url, headers=headers, params=params,
+                )
+            return response
+
         sid, _ = self.session.ensure_valid_sid()
         kwargs: dict[str, Any] = {"headers": self._headers(sid)}
         if json_body is not None:

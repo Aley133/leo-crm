@@ -11,7 +11,7 @@ from typing import Any
 import httpx
 
 from tools import kaspi_fast_dumping_agent as base
-from tools.kaspi_fast_http_runtime import httpx_runtime_options
+from tools.kaspi_fast_http_runtime import httpx_runtime_options, read_merchant_offer
 from tools.kaspi_fast_dumping_session import (
     IDMC_LOGIN_PAGE,
     IDMC_LOGIN_URL,
@@ -215,7 +215,7 @@ def read_offer_state(
                 }
                 if active is not None:
                     params["a"] = str(active).lower()
-                response = client.get(BFF_OFFER_URL, params=params, headers=_headers(session))
+                response = read_merchant_offer(client, BFF_OFFER_URL, params=params, headers=_headers(session))
                 if response.status_code in (401, 403):
                     raise PermissionError(f"Merchant BFF returned HTTP {response.status_code}")
                 response.raise_for_status()
@@ -249,9 +249,9 @@ def read_offer_state(
             )
         except Exception as exc:
             last_error = exc
-            if refresh:
+            if refresh or not isinstance(exc, PermissionError):
                 break
-    raise RuntimeError(f"Не удалось прочитать Merchant offer-state: {last_error}")
+    raise RuntimeError(f"Не удалось прочитать Merchant offer-state: {last_error}") from last_error
 
 
 def write_offer_state(
@@ -394,7 +394,6 @@ async def process_apply(
 
     try:
         async with base._WRITE_LOCK:
-            await asyncio.to_thread(merchant_session.ensure_valid_sid)
             live = await asyncio.to_thread(
                 read_offer_state,
                 merchant_session,
@@ -554,7 +553,6 @@ async def process_verify(
     status = "succeeded"
     try:
         async with base._WRITE_LOCK:
-            await asyncio.to_thread(merchant_session.ensure_valid_sid)
             live = await asyncio.to_thread(
                 read_offer_state,
                 merchant_session,

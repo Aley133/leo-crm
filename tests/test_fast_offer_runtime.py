@@ -148,3 +148,66 @@ def test_preorder_is_bounded_for_supplier_monitoring():
     assert _clamp_preorder(-5) == 0
     assert _clamp_preorder(3) == 3
     assert _clamp_preorder(999) == 60
+
+
+@pytest.mark.parametrize("reader", ["fast_dumping", "preorder"])
+@pytest.mark.parametrize(
+    ("responses", "refreshes", "succeeds"),
+    [
+        (("timeout", 200), [False], True),
+        (("timeout", "timeout"), [False], False),
+        ((503, 200), [False], True),
+        ((403, 200), [False, True], True),
+        ((403, 403), [False, True], False),
+    ],
+)
+def test_offer_read_keeps_session_on_transport_error_and_refreshes_only_on_auth_error(
+    monkeypatch, reader, responses, refreshes, succeeds,
+):
+    import httpx
+    from tools import kaspi_fast_http_runtime, kaspi_fast_offer_runtime
+    from tools.product_discovery.kaspi_offer_creator import MerchantOfferApi
+
+    monkeypatch.setattr(kaspi_fast_http_runtime.time, "sleep", lambda _delay: None)
+    replies = iter(responses)
+    auth_calls = []
+    requests = []
+
+    def handle(request):
+        requests.append(request)
+        assert request.method == "GET"
+        assert request.url.path == "/bff/offer-view/list"
+        assert request.url.params["t"] == "123456"
+        reply = next(replies)
+        if reply == "timeout":
+            raise httpx.ConnectTimeout("timed out", request=request)
+        return httpx.Response(reply, json={"data": [{
+            "sku": "123456", "masterSku": "123456",
+            "availabilities": [{"storeId": "store", "stockCount": 2, "preOrder": 0}],
+            "cityPrices": [{"cityId": "city", "value": 5000}],
+        }]})
+
+    with httpx.Client(transport=httpx.MockTransport(handle)) as client:
+        def authenticated_client(*, force_refresh=False):
+            auth_calls.append(force_refresh)
+            return client
+
+        session = SimpleNamespace(
+            user_agent="test", merchant_uid="merchant",
+            authenticated_client=authenticated_client,
+        )
+
+        def read():
+            if reader == "preorder":
+                return MerchantOfferApi(session, store_id="store", city_id="city").read_offer("123456")
+            return kaspi_fast_offer_runtime.read_offer_state(
+                session, merchant_uid="merchant", sku="123456", store_id="store", city_id="city",
+            )
+
+        if succeeds:
+            assert read().price_kzt == 5000
+        else:
+            with pytest.raises((RuntimeError, httpx.HTTPError)):
+                read()
+        assert auth_calls == refreshes
+        assert len(requests) == len(responses)
