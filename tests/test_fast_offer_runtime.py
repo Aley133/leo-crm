@@ -211,3 +211,56 @@ def test_offer_read_keeps_session_on_transport_error_and_refreshes_only_on_auth_
                 read()
         assert auth_calls == refreshes
         assert len(requests) == len(responses)
+
+
+def test_pending_offer_with_target_values_waits_for_kaspi(monkeypatch):
+    from tools import kaspi_fast_offer_runtime as runtime
+
+    payloads = []
+    live = runtime.OfferState(
+        found=True, sku="sku", store_id="store", stock_count=5, preorder_days=0,
+        nested_available="yes", row_available=True, price_kzt=21000, query_mode="active",
+        operation_type="IN_PROGRESS", processed=False, applied_before=None, raw_status=None,
+    )
+
+    async def post(url, token, payload, **kwargs):
+        if url.endswith("prepare-apply"):
+            return {
+                "ready": True, "sku": "sku", "city_id": "city", "stock_count": 5,
+                "preorder_days": 0, "target_price_kzt": 21000, "fulfillment_mode": "inventory",
+            }
+        payloads.append(payload)
+        return {"status": "done"}
+
+    def unexpected_write(*args, **kwargs):
+        pytest.fail("An offer with a pending Kaspi operation must not be written again")
+
+    monkeypatch.setattr(runtime.base, "_post_json_with_retry", post)
+    monkeypatch.setattr(runtime.base, "_log", lambda *args, **kwargs: None)
+    monkeypatch.setattr(runtime.base, "_WRITE_LOCK", asyncio.Lock())
+    monkeypatch.setattr(runtime, "read_offer_state", lambda *args, **kwargs: live)
+    monkeypatch.setattr(runtime, "write_offer_state", unexpected_write)
+
+    async def run():
+        common = {
+            "api_url": "https://crm.example", "token": "test", "agent_id": "agent",
+            "workspace_id": 1, "merchant_uid": "merchant", "store_id": "store",
+            "merchant_session": SimpleNamespace(),
+        }
+        await runtime.process_apply(job={"id": 1, "lease_token": "test"}, **common)
+        verify_job = {
+            "id": 1, "lease_token": "test", "merchant_sku": "sku", "city_id": "city",
+            "target_stock_count": 5, "target_preorder_days": 0, "target_price_kzt": 21000,
+        }
+        await runtime.process_verify(job=verify_job, **common)
+        live.operation_type = None
+        live.processed = True
+        await runtime.process_verify(job=verify_job, **common)
+
+    asyncio.run(run())
+    assert payloads[0]["verified"] is False
+    assert payloads[0]["error_code"] == "waiting_existing_operation"
+    assert payloads[1]["error_code"] == "kaspi_operation_in_progress"
+    assert payloads[1]["observed_own_price_kzt"] is None
+    assert payloads[2]["status"] == "succeeded"
+    assert payloads[2]["observed_own_price_kzt"] == "21000"

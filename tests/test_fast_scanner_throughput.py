@@ -117,3 +117,40 @@ def test_market_coverage_is_false_when_page_limit_is_exhausted(
         )
     )
     assert snapshot.offers_complete is complete
+
+
+def test_name_search_recovers_only_the_exact_card_after_wrong_redirect():
+    def handler(request):
+        path = request.url.path
+        if path == "/shop/p/old-name-123456/":
+            return httpx.Response(302, headers={"Location": "/shop/p/other-987654/"})
+        if path in {"/shop/p/other-987654/", "/shop/p/canonical-123456/"}:
+            return httpx.Response(200, text='"promoConditions":{"categoryCodes":[]}')
+        if request.url.params.get("text") == "Old name":
+            return httpx.Response(200, text='<a href="/shop/p/canonical-123456/">Exact</a>')
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True) as client:
+            _, _, url = await scanner._open_product_page(
+                client, master_id="123456", city_id="city", product_name_hint="Old name",
+            )
+            assert httpx.URL(url).path == "/shop/p/canonical-123456/"
+
+    asyncio.run(run())
+
+
+def test_card_resolution_preserves_transport_failure():
+    def handler(request):
+        if request.url.path == "/shop/p/product-123456/":
+            raise httpx.ConnectTimeout("timed out", request=request)
+        return httpx.Response(404)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            with pytest.raises(RuntimeError, match="123456: ConnectTimeout"):
+                await scanner._open_product_page(
+                    client, master_id="123456", city_id="city", product_name_hint=None,
+                )
+
+    asyncio.run(run())

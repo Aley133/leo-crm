@@ -435,13 +435,7 @@ async def process_apply(
                             f"Защитная блокировка: CRM FIFO={crm_stock}, Kaspi stock={live.stock_count}. "
                             "Fast Agent не увеличивает остаток поверх более низкого Kaspi, чтобы не воскресить проданную единицу."
                         )
-            if error_code is None and live.pending and not _matches(
-                live,
-                mode=mode,
-                stock=crm_stock,
-                preorder=preorder,
-                price=target_price,
-            ):
+            if error_code is None and live.pending:
                 accepted = True
                 error_code = "waiting_existing_operation"
                 error_message = json.dumps(_state_summary(live), ensure_ascii=False)
@@ -478,7 +472,7 @@ async def process_apply(
                         store_id=store_id,
                         city_id=city_id,
                     )
-                    verified = _matches(
+                    verified = not after.pending and _matches(
                         after,
                         mode=mode,
                         stock=crm_stock,
@@ -561,12 +555,12 @@ async def process_verify(
                 store_id=store_id,
                 city_id=city_id,
             )
-        if _matches(live, mode=mode, stock=stock, preorder=preorder, price=target):
-            observed = live.price_kzt if live.price_kzt is not None else target
-        elif live.pending:
+        if live.pending:
             status = "failed"
             error_code = "kaspi_operation_in_progress"
             error_message = json.dumps(_state_summary(live), ensure_ascii=False)
+        elif _matches(live, mode=mode, stock=stock, preorder=preorder, price=target):
+            observed = live.price_kzt if live.price_kzt is not None else target
         else:
             status = "failed"
             error_code = "offer_state_mismatch"

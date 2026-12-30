@@ -132,13 +132,16 @@ const renderFloor = (force = false) => {
   </article>`).join("") || '<p class="fast-card-reason">Товаров на пороге нет.</p>';
 };
 
+const verificationPending = (state) => state?.last_error_code === "kaspi_operation_in_progress";
+const pendingReason = "Kaspi ещё обрабатывает предыдущую запись. Подтверждение будет проверено повторно.";
+
 const renderAttention = (force = false) => {
   if (!attentionSection.classList.contains("is-open")) return;
   if (!force && (attentionList.matches(":hover") || attentionList.contains(document.activeElement))) return;
   const needingAttention = rows.filter((row) => attentionStatuses.has(statusOf(row)));
   document.querySelector("#attention-count").textContent = needingAttention.length;
   attentionList.innerHTML = needingAttention.map((row) => `<article class="attention-item" data-product-id="${row.product_id}">
-    <div>${scanPriorityBadge(row)}<span class="fast-status ${statusView(row).kind}">${escapeHtml(statusView(row).label)}</span><h3>${escapeHtml(row.name)}</h3><small>SKU ${escapeHtml(row.merchant_sku || "—")}</small><p>${escapeHtml(row.state?.last_error_message || row.state?.status_reason || "Проверьте настройки товара")}</p></div>
+    <div>${scanPriorityBadge(row)}<span class="fast-status ${statusView(row).kind}">${escapeHtml(statusView(row).label)}</span><h3>${escapeHtml(row.name)}</h3><small>SKU ${escapeHtml(row.merchant_sku || "—")}</small><p>${escapeHtml(verificationPending(row.state) ? pendingReason : row.state?.last_error_message || row.state?.status_reason || "Проверьте настройки товара")}</p></div>
     <div class="floor-action"><button class="button secondary edit-policy" type="button">Настроить</button>${row.state?.automatic_writes_paused ? '<button class="button resume-product" type="button">Возобновить</button>' : ""}${removeButton}</div>
   </article>`).join("") || '<p class="fast-card-reason">Товаров, требующих внимания, нет.</p>';
 };
@@ -195,7 +198,7 @@ const card = (row) => {
       <div><span>Agent / версия решения</span><strong>${escapeHtml(state.last_agent_id || "—")}</strong><small>state v${Number(state.state_version || 0)}</small></div>
       <div><span>Канал</span><strong>Realtime API</strong><small>Прямая запись через HTTP</small></div>
     </div>
-    <div class="fast-card-reason"><strong>${escapeHtml(view.label)}.</strong> ${escapeHtml(state.pause_reason || state.status_reason || "Первая проверка ещё не выполнялась.")}${state.last_error_message ? ` · ${escapeHtml(state.last_error_message)}` : ""}</div>
+    <div class="fast-card-reason"><strong>${escapeHtml(view.label)}.</strong> ${escapeHtml(state.pause_reason || state.status_reason || "Первая проверка ещё не выполнялась.")}${verificationPending(state) ? ` · ${pendingReason}` : state.last_error_message ? ` · ${escapeHtml(state.last_error_message)}` : ""}</div>
     <details class="fast-details" data-product-id="${row.product_id}" data-state-version="${Number(state.state_version || 0)}"><summary>Офферы и проверка buyer-context · ${Number(state.offers_count || 0)}</summary><div class="offers-container"><p class="fast-card-reason">Раскройте блок — CRM загрузит диагностику только этого товара.</p></div></details>
   </article>`;
 };
