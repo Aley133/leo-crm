@@ -123,7 +123,7 @@ jobs:
           git tag -f kaspi-fast-dumping-agent-latest $env:GITHUB_SHA
           git push origin refs/tags/kaspi-fast-dumping-agent-latest --force
           gh release view kaspi-fast-dumping-agent-latest *> $null
-          $notes = "LEO Agent 1.2.13: чтение оффера Kaspi с ограниченным повтором при временном сетевом сбое."
+          $notes = "LEO Agent 1.2.14: подтверждение записи после завершения операции Kaspi и уточнённая диагностика поиска карточек."
           if ($LASTEXITCODE -ne 0) {
             gh release create kaspi-fast-dumping-agent-latest `
               --target "$env:GITHUB_SHA" `

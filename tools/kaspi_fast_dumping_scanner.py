@@ -846,74 +846,84 @@ async def _open_product_page(
         f"https://kaspi.kz/shop/p/product-{master_id}/?c={city_id}",
         f"https://kaspi.kz/shop/p/{master_id}/?c={city_id}",
     ])
-    seen: set[str] = set()
-    for url in candidates:
-        if url in seen:
-            continue
-        seen.add(url)
+    headers = {
+        "User-Agent": HEADERS["User-Agent"],
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": HEADERS["Accept-Language"],
+    }
+    last_temporary_error: httpx.HTTPError | None = None
+    exact_page_seen = False
+
+    async def fetch(url: str) -> httpx.Response | None:
+        nonlocal last_temporary_error
         try:
-            page = await _request_with_retry(client, "GET", url, headers={
-                "User-Agent": HEADERS["User-Agent"],
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": HEADERS["Accept-Language"],
-            })
-        except httpx.HTTPError:
-            if url == cached_url:
-                _PRODUCT_URLS.pop(cache_key, None)
-            continue
+            return await _request_with_retry(client, "GET", url, headers=headers)
+        except httpx.HTTPStatusError as exc:
+            if exc.response.status_code in (403, 429) or exc.response.status_code >= 500:
+                last_temporary_error = exc
+        except httpx.HTTPError as exc:
+            last_temporary_error = exc
+        return None
+
+    def exact_card(page: httpx.Response | None) -> tuple[httpx.Response, dict[str, Any], str] | None:
+        nonlocal exact_page_seen
+        if page is None:
+            return None
+        url = str(page.url)
+        route = urlparse(url)
+        if (
+            route.scheme != "https"
+            or route.hostname not in {"kaspi.kz", "www.kaspi.kz"}
+            or not route.path.startswith("/shop/p/")
+            or _product_id_from_url(route.path) != master_id
+        ):
+            return None
+        exact_page_seen = True
         promo = _promo_conditions(page.text)
-        resolved_id = _product_id_from_url(str(page.url))
-        # The public photo is independent from the offers payload. Kaspi can
-        # omit promoConditions while still returning the exact public card and
-        # its og:image. Product Test and the lazy CRM photo resolver therefore
-        # accept an exact master-id match, just like the standalone lab. Fast
-        # Dumping keeps require_promo=True because its offers request needs the
-        # category context from promoConditions.
-        if url == cached_url and resolved_id != master_id:
-            _PRODUCT_URLS.pop(cache_key, None)
-            continue
-        if promo is not None or (not require_promo and resolved_id == master_id):
-            if resolved_id == master_id:
-                _remember_product_url(cache_key, str(page.url))
-            return page, promo or {}, str(page.url)
+        if promo is None and require_promo:
+            return None
+        _remember_product_url(cache_key, url)
+        return page, promo or {}, url
+
+    for url in dict.fromkeys(candidates):
+        result = exact_card(await fetch(url))
+        if result is not None:
+            return result
         if url == cached_url:
             _PRODUCT_URLS.pop(cache_key, None)
-    # Some Kaspi variants do not resolve id-only paths. Search only as a
-    # fallback, then open the exact card link carrying the requested master ID.
-    for search_url in (
+
+    # The public search can reveal the exact slug when ID-only URLs fail.
+    search_urls = [
         f"https://kaspi.kz/shop/search/?text={quote(master_id)}&c={quote(city_id)}",
         f"https://kaspi.kz/shop/?text={quote(master_id)}&c={quote(city_id)}",
-    ):
-        try:
-            search = await _request_with_retry(client, "GET", search_url, headers={
-                "User-Agent": HEADERS["User-Agent"],
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": HEADERS["Accept-Language"],
-            })
-        except httpx.HTTPError:
+    ]
+    if product_name_hint:
+        search_urls.append(
+            f"https://kaspi.kz/shop/search/?text={quote(product_name_hint)}&c={quote(city_id)}"
+        )
+    for url in dict.fromkeys(search_urls):
+        search = await fetch(url)
+        if search is None:
             continue
-        if not require_promo and _product_id_from_url(str(search.url)) == master_id:
-            return search, _promo_conditions(search.text) or {}, str(search.url)
+        result = exact_card(search)
+        if result is not None:
+            return result
         card_url = _product_link_from_search_html(search.text, master_id)
         if not card_url:
             continue
-        try:
-            page = await _request_with_retry(client, "GET", _city_url(card_url, city_id), headers={
-                "User-Agent": HEADERS["User-Agent"],
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": HEADERS["Accept-Language"],
-            })
-        except httpx.HTTPError:
-            continue
-        promo = _promo_conditions(page.text)
-        resolved_id = _product_id_from_url(str(page.url)) or _product_id_from_url(card_url)
-        if promo is not None or (not require_promo and resolved_id == master_id):
-            if resolved_id == master_id:
-                _remember_product_url(cache_key, str(page.url))
-            return page, promo or {}, str(page.url)
-    raise ValueError(
-        "Kaspi product page was not resolved from SKU. Set KASPI_PRODUCT_NAME in .env once for this test SKU and retry."
-    )
+        result = exact_card(await fetch(_city_url(card_url, city_id)))
+        if result is not None:
+            return result
+
+    if last_temporary_error is not None:
+        if isinstance(last_temporary_error, httpx.HTTPStatusError):
+            detail = f"HTTP {last_temporary_error.response.status_code}"
+        else:
+            detail = type(last_temporary_error).__name__
+        raise RuntimeError(f"Не удалось загрузить карточку Kaspi {master_id}: {detail}.") from last_temporary_error
+    if exact_page_seen:
+        raise ValueError(f"Kaspi открыл карточку {master_id}, но не вернул данные для запроса продавцов.")
+    raise ValueError(f"Kaspi не вернул точную карточку {master_id}. Проверьте код товара и доступность карточки.")
 
 
 async def inspect_kaspi_product(
