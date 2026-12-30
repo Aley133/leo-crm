@@ -542,7 +542,7 @@ def test_fast_dumping_still_requires_promo_conditions(monkeypatch) -> None:
         return httpx.Response(200, text="<html></html>", request=httpx.Request("GET", url))
 
     monkeypatch.setattr(kaspi_fast_dumping_scanner, "_request_with_retry", fake_request)
-    with pytest.raises(ValueError, match="not resolved"):
+    with pytest.raises(ValueError, match="не вернул данные для запроса продавцов"):
         asyncio.run(
                 _open_product_page(
                     object(),
